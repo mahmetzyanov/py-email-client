@@ -7,6 +7,7 @@ imported and tested on platforms without that module (for example Windows).
 """
 
 import locale
+import os
 import sys
 import textwrap
 from datetime import datetime
@@ -63,6 +64,145 @@ def short_error_text(exc, limit=240):
         else:
             text = text[: limit - 3].rstrip() + "..."
     return text
+
+
+def _bundled_terminfo_dirs(prefixes=None):
+    """Locate terminfo databases shipped with the running Python.
+
+    uv-managed CPython builds bundle their own terminfo files under
+    ``<prefix>/share/terminfo``, but ncurses cannot discover a relocatable
+    database on its own.  A venv has a different ``sys.prefix`` from the
+    interpreter, so both prefixes are checked.
+    """
+    if prefixes is None:
+        prefixes = (
+            getattr(sys, "prefix", None),
+            getattr(sys, "base_prefix", None),
+        )
+    found = []
+    seen_prefixes = set()
+    for prefix in prefixes:
+        if not prefix:
+            continue
+        normalized = os.path.normcase(os.path.abspath(prefix))
+        if normalized in seen_prefixes:
+            continue
+        seen_prefixes.add(normalized)
+        for relative in (("share", "terminfo"), ("lib", "terminfo")):
+            path = os.path.join(prefix, *relative)
+            if os.path.isdir(path) and path not in found:
+                found.append(path)
+    return found
+
+
+def _ensure_bundled_terminfo():
+    """Expose interpreter-bundled terminfo through TERMINFO_DIRS.
+
+    Existing user entries are preserved.  When TERMINFO_DIRS is unset, the
+    normal system directories are added explicitly so that replacing the
+    default search path does not hide entries installed by the OS.  Returns
+    True when the environment was changed.
+    """
+    bundled = _bundled_terminfo_dirs()
+    if not bundled:
+        return False
+    current = os.environ.get("TERMINFO_DIRS", "")
+    if current:
+        entries = current.split(os.pathsep)
+    else:
+        entries = []
+        for path in (
+            "/etc/terminfo",
+            "/lib/terminfo",
+            "/usr/share/terminfo",
+            "/usr/lib/terminfo",
+        ):
+            if os.path.isdir(path) and path not in entries:
+                entries.append(path)
+    changed = False
+    for path in bundled:
+        if path not in entries:
+            entries.append(path)
+            changed = True
+    if not changed:
+        return False
+    value = os.pathsep.join(entries)
+    if value == current:
+        return False
+    os.environ["TERMINFO_DIRS"] = value
+    return True
+
+
+def _terminal_candidates():
+    """Return TERM values to try, starting with the user-provided value."""
+    current = (os.environ.get("TERM") or "").strip()
+    candidates = []
+    if current:
+        candidates.append(current)
+    for term in (
+        "xterm-256color",
+        "xterm",
+        "screen-256color",
+        "screen",
+        "linux",
+        "vt100",
+        "ansi",
+    ):
+        if term not in candidates:
+            candidates.append(term)
+    return candidates
+
+
+def _terminal_failure_message(detail=None):
+    """Build an actionable message for a missing/invalid terminfo database."""
+    term = os.environ.get("TERM") or "(unset)"
+    message = (
+        "Cannot initialize the terminal: no usable terminfo entry was found "
+        "for TERM={}".format(term)
+    )
+    if detail:
+        message += " ({})".format(short_error_text(detail, 120))
+    message += (
+        ". Install the terminfo database (Debian/antiX/Ubuntu: sudo apt-get "
+        "install ncurses-base ncurses-term) and run from a real terminal with "
+        "TERM set, for example: TERM=xterm-256color uv run pymail-lite."
+    )
+    if os.environ.get("TERMINFO") or os.environ.get("TERMINFO_DIRS"):
+        message += (
+            " If TERMINFO or TERMINFO_DIRS is set manually, check that it "
+            "points to a valid terminfo directory."
+        )
+    return message
+
+
+def prepare_terminal():
+    """Make a usable terminfo/TERM available before curses starts.
+
+    On POSIX systems the curses module needs a compiled terminfo entry both
+    to initialize the screen and to decode keys.  uv-managed Pythons ship a
+    database that ncurses does not search automatically, and non-interactive
+    launchers sometimes omit TERM.  This function adds the bundled database
+    to TERMINFO_DIRS and selects a working fallback TERM when necessary.
+    Returns the selected TERM, or None when the current platform/curses module
+    does not expose setupterm (notably windows-curses).
+    """
+    if os.name == "nt" or curses is None:
+        return None
+    setupterm = getattr(curses, "setupterm", None)
+    if setupterm is None:
+        return None
+    _ensure_bundled_terminfo()
+    last_detail = None
+    for term in _terminal_candidates():
+        try:
+            setupterm(term=term)
+        except (curses.error, OSError, UnicodeError) as exc:
+            last_detail = str(exc) or exc.__class__.__name__
+            continue
+        if os.environ.get("TERM") != term:
+            os.environ["TERM"] = term
+        return term
+    raise UiError(_terminal_failure_message(last_detail))
 
 
 def single_line_text(text):
@@ -1325,6 +1465,7 @@ def run_ui(
             "on Linux use a Python build with curses support."
         )
 
+    prepare_terminal()
     controller = MailController(
         cache=cache,
         client=client,
@@ -1340,4 +1481,8 @@ def run_ui(
     except KeyboardInterrupt:
         raise
     except curses.error as exc:
-        raise UiError("Terminal error: " + short_error_text(exc)) from exc
+        detail = short_error_text(exc)
+        lowered = detail.lower()
+        if "setupterm" in lowered or "terminfo" in lowered:
+            raise UiError(_terminal_failure_message(detail)) from exc
+        raise UiError("Terminal error: " + detail) from exc

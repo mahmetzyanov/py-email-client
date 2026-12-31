@@ -73,6 +73,23 @@ class FakeCurses:
         return function(screen, *args)
 
 
+class FakeSetupCurses:
+    """Just enough of the POSIX curses module to test setupterm probing."""
+
+    class error(Exception):
+        pass
+
+    def __init__(self, valid_terms):
+        self.valid_terms = set(valid_terms)
+        self.calls = []
+
+    def setupterm(self, term=None, fd=-1):
+        self.calls.append(term)
+        if term not in self.valid_terms:
+            raise self.error("setupterm: could not find terminfo database")
+        return 0
+
+
 class FakeScreen:
     def __init__(self, events, height=40, width=100):
         self.events = deque(events)
@@ -776,6 +793,130 @@ class TuiTests(unittest.TestCase):
                 )
         self.assertIn("windows-curses", str(caught.exception))
         self.assertIn("uv sync", str(caught.exception))
+
+
+class TerminalSetupTests(unittest.TestCase):
+    """Linux/uv terminfo discovery and TERM fallback logic, platform-neutral."""
+
+    def _prepare(self, fake_curses, environment, name="posix"):
+        with mock.patch.object(ui_curses.os, "name", name), mock.patch.object(
+            ui_curses, "curses", fake_curses
+        ), mock.patch.object(
+            ui_curses, "_ensure_bundled_terminfo", return_value=False
+        ):
+            with mock.patch.dict(os.environ, environment, clear=False):
+                chosen = ui_curses.prepare_terminal()
+                return chosen, dict(os.environ)
+
+    def test_valid_term_is_not_changed(self):
+        fake = FakeSetupCurses({"xterm-256color"})
+        chosen, environment = self._prepare(
+            fake,
+            {
+                "TERM": "xterm-256color",
+                "TERMINFO": "",
+                "TERMINFO_DIRS": "",
+            },
+        )
+        self.assertEqual(chosen, "xterm-256color")
+        self.assertEqual(environment["TERM"], "xterm-256color")
+        self.assertEqual(fake.calls, ["xterm-256color"])
+
+    def test_invalid_term_falls_back_to_xterm(self):
+        fake = FakeSetupCurses({"xterm"})
+        chosen, environment = self._prepare(
+            fake,
+            {"TERM": "not-a-real-term", "TERMINFO": "", "TERMINFO_DIRS": ""},
+        )
+        self.assertEqual(chosen, "xterm")
+        self.assertEqual(environment["TERM"], "xterm")
+        self.assertEqual(
+            fake.calls,
+            ["not-a-real-term", "xterm-256color", "xterm"],
+        )
+
+    def test_missing_term_uses_known_fallback(self):
+        fake = FakeSetupCurses({"xterm-256color"})
+        chosen, environment = self._prepare(
+            fake,
+            {"TERM": "", "TERMINFO": "", "TERMINFO_DIRS": ""},
+        )
+        self.assertEqual(chosen, "xterm-256color")
+        self.assertEqual(environment["TERM"], "xterm-256color")
+        self.assertEqual(fake.calls[0], "xterm-256color")
+
+    def test_no_usable_term_raises_actionable_error(self):
+        fake = FakeSetupCurses(set())
+        with mock.patch.object(ui_curses.os, "name", "posix"), mock.patch.object(
+            ui_curses, "curses", fake
+        ), mock.patch.object(
+            ui_curses, "_ensure_bundled_terminfo", return_value=False
+        ):
+            with mock.patch.dict(
+                os.environ,
+                {"TERM": "broken", "TERMINFO": "", "TERMINFO_DIRS": ""},
+                clear=False,
+            ):
+                with self.assertRaises(ui_curses.UiError) as caught:
+                    ui_curses.prepare_terminal()
+        message = str(caught.exception)
+        self.assertIn("TERM=broken", message)
+        self.assertIn("ncurses-base", message)
+        self.assertIn("setupterm", message)
+        self.assertIn("TERM=xterm-256color", message)
+
+    def test_windows_skips_terminfo_probing(self):
+        fake = FakeSetupCurses(set())
+        chosen, environment = self._prepare(
+            fake, {"TERM": "whatever"}, name="nt"
+        )
+        self.assertIsNone(chosen)
+        self.assertEqual(environment["TERM"], "whatever")
+        self.assertEqual(fake.calls, [])
+
+    def test_bundled_terminfo_directory_is_detected(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            venv = os.path.join(tempdir, "venv")
+            base = os.path.join(tempdir, "python")
+            bundled = os.path.join(base, "share", "terminfo")
+            os.makedirs(bundled)
+            dirs = ui_curses._bundled_terminfo_dirs([venv, base])
+        self.assertEqual(dirs, [bundled])
+
+    def test_bundled_terminfo_is_appended_to_existing_search_path(self):
+        bundled = os.path.join("somewhere", "share", "terminfo")
+        with mock.patch.object(
+            ui_curses, "_bundled_terminfo_dirs", return_value=[bundled]
+        ), mock.patch.dict(
+            os.environ, {"TERMINFO_DIRS": "CUSTOM"}, clear=False
+        ):
+            changed = ui_curses._ensure_bundled_terminfo()
+            entries = os.environ["TERMINFO_DIRS"].split(os.pathsep)
+        self.assertTrue(changed)
+        self.assertEqual(entries[0], "CUSTOM")
+        self.assertIn(bundled, entries)
+
+    def test_bundled_terminfo_is_used_when_search_path_is_unset(self):
+        bundled = os.path.join("somewhere", "share", "terminfo")
+        with mock.patch.object(
+            ui_curses, "_bundled_terminfo_dirs", return_value=[bundled]
+        ), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TERMINFO_DIRS", None)
+            changed = ui_curses._ensure_bundled_terminfo()
+            entries = os.environ["TERMINFO_DIRS"].split(os.pathsep)
+        self.assertTrue(changed)
+        self.assertIn(bundled, entries)
+
+    def test_no_bundled_terminfo_leaves_environment_untouched(self):
+        with mock.patch.object(
+            ui_curses, "_bundled_terminfo_dirs", return_value=[]
+        ), mock.patch.dict(
+            os.environ, {"TERMINFO_DIRS": "CUSTOM"}, clear=False
+        ):
+            changed = ui_curses._ensure_bundled_terminfo()
+            value = os.environ["TERMINFO_DIRS"]
+        self.assertFalse(changed)
+        self.assertEqual(value, "CUSTOM")
 
 
 if __name__ == "__main__":
