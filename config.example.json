@@ -1,0 +1,11 @@
+{
+  "imap_host": "imap.example.com",
+  "imap_port": 993,
+  "username": "user@example.com",
+  "password_env": "PYMAIL_PASS",
+  "mailbox": "INBOX",
+  "fetch_limit": 50,
+  "mark_seen_on_open": true,
+  "cache_db": "~/.cache/pymail-lite/mail.db",
+  "socket_timeout": 15
+}
