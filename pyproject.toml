@@ -1,0 +1,22 @@
+[project]
+name = "py-email-client"
+version = "0.1.0"
+description = "pymail-lite: a lightweight terminal IMAP email reader"
+readme = "README.md"
+authors = [
+    { name = "Marat A.", email = "maratahmetzyanov@mail.ru" }
+]
+requires-python = ">=3.9,<3.12"
+dependencies = [
+    # Python's curses module is part of the standard library on Linux;
+    # on Windows it is provided by this small platform-specific package.
+    "windows-curses>=2.4.2; sys_platform == 'win32'",
+]
+
+[project.scripts]
+py-email-client = "py_email_client.main:main"
+pymail-lite = "py_email_client.main:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"

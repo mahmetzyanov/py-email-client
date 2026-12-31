@@ -1,11 +1,16 @@
 # pymail-lite
 
 Лёгкий терминальный IMAP-клиент для чтения почты на старом железе
-(ASUS Eee PC 1201HA, Intel Atom, antiX Linux i386). Написан только на
-стандартной библиотеке Python: никаких `pip install`, `rich`, `textual`,
-`urwid`, `aiohttp`, `beautifulsoup4` и прочих зависимостей.
+(ASUS Eee PC 1201HA, Intel Atom, antiX Linux i386). Основной рантайм —
+стандартная библиотека Python: без `rich`, `textual`, `urwid`, `aiohttp`,
+`beautifulsoup4` и прочих тяжёлых зависимостей.
 
-Целевые версии Python — **3.9–3.11** (код также проверен на 3.14).
+Поддерживаются Linux и Windows. На Linux сторонних зависимостей нет вообще;
+на Windows единственное исключение — небольшой пакет `windows-curses`, потому
+что в Windows нет стандартного модуля `curses`. Им управляет `uv`.
+
+Целевые версии Python — **3.9–3.11**. Проект оформлен как uv-пакет
+(`py-email-client`); приложение называется `pymail-lite`.
 
 ## Возможности
 
@@ -23,7 +28,37 @@
 - понятные ошибки без traceback внутри curses; терминал всегда
   восстанавливается через `curses.wrapper`.
 
-## Быстрый старт
+## Быстрый старт с uv
+
+Нужен установленный [uv](https://docs.astral.sh/uv/). Версия Python для
+проекта закреплена в `.python-version` (3.11); uv сам скачает подходящий
+интерпретатор, если его нет. Диапазон `>=3.9,<3.12` объявлен в
+`pyproject.toml`.
+
+```sh
+uv sync
+uv run pymail-lite --help
+```
+
+`uv sync` создаёт `.venv` и ставит зависимости проекта. На Linux это только
+сам проект (сторонних библиотек нет), на Windows дополнительно ставится
+`windows-curses`. После этого доступны команды:
+
+```sh
+uv run pymail-lite             # основной способ запуска
+uv run py-email-client         # то же самое, второй entry point
+uv run python main.py          # запуск через корневой скрипт
+uv run python -m py_email_client
+```
+
+Все они ведут в один и тот же код. При желании можно зафиксировать другую
+поддерживаемую версию Python, например:
+
+```sh
+uv run --python 3.9 pymail-lite
+```
+
+### Linux / antiX
 
 ```sh
 mkdir -p ~/.config/pymail-lite
@@ -35,21 +70,58 @@ $EDITOR ~/.config/pymail-lite/config.json
 
 # пароль НЕ хранится в config.json:
 export PYMAIL_PASS='ваш-пароль'
-
-python3 main.py
+uv run pymail-lite
 ```
 
-Если переменная окружения из `password_env` не задана или пуста, пароль
-запрашивается через `getpass` **до** запуска curses. Пароль никогда не
-записывается в конфиг, кэш или сообщения об ошибках. Ключ `"password"` в
-`config.json` игнорируется с предупреждением.
+На Linux с Python 3.9–3.11 и встроенным `curses` можно обойтись без uv:
+`python3 main.py` (корневые модули — совместимые запускаторы, см. ниже).
+Путь по умолчанию: `~/.config/pymail-lite/config.json`.
 
-Запускать можно из каталога проекта или по полному пути:
-`python3 /path/to/pymail-lite/main.py`.
+### Windows
+
+Запускать нужно в настоящем окне консоли (PowerShell, cmd или Windows
+Terminal), а не в панели вывода IDE: curses нужен интерактивный TTY.
+
+PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.config\pymail-lite" | Out-Null
+Copy-Item config.example.json "$HOME\.config\pymail-lite\config.json"
+notepad "$HOME\.config\pymail-lite\config.json"
+$env:PYMAIL_PASS = 'ваш-пароль'
+
+uv sync
+uv run pymail-lite
+```
+
+cmd.exe:
+
+```bat
+mkdir "%USERPROFILE%\.config\pymail-lite"
+copy config.example.json "%USERPROFILE%\.config\pymail-lite\config.json"
+notepad "%USERPROFILE%\.config\pymail-lite\config.json"
+set PYMAIL_PASS=ваш-пароль
+
+uv sync
+uv run pymail-lite
+```
+
+`~` в конфиге раскрывается в профиль пользователя, поэтому на Windows пути по
+умолчанию выглядят так:
+
+- конфиг: `C:\Users\<user>\.config\pymail-lite\config.json`;
+- кэш: `C:\Users\<user>\.cache\pymail-lite\mail.db`.
+
+`uv sync` на Windows автоматически устанавливает `windows-curses` из
+`pyproject.toml`. Если запустить приложение без него, оно завершится с
+подсказкой использовать `uv sync` / `uv run pymail-lite`. Проверка прав
+`chmod` на Windows не выполняется: файл наследует ACL профиля пользователя.
 
 ### Офлайн-режим
 
 ```sh
+uv run pymail-lite --offline
+# без uv, на Linux:
 python3 main.py --offline
 ```
 
@@ -66,6 +138,11 @@ python3 main.py --offline
 --limit N        переопределить fetch_limit
 --offline        не подключаться к IMAP, читать только кэш
 ```
+
+Если переменная окружения из `password_env` не задана или пуста, пароль
+запрашивается через `getpass` **до** запуска curses. Пароль никогда не
+записывается в конфиг, кэш или сообщения об ошибках. Ключ `"password"` в
+`config.json` игнорируется с предупреждением.
 
 ## Конфигурация
 
@@ -96,9 +173,9 @@ python3 main.py --offline
 | `cache_db` | путь к SQLite-базе (`~` раскрывается) |
 | `socket_timeout` | таймаут сокета в секундах |
 
-Если файл конфигурации доступен группе или другим пользователям, при запуске
-выводится предупреждение с рекомендацией `chmod 600`. Рекомендуется также
-держать домашний каталог закрытым.
+На POSIX-системах, если файл конфигурации доступен группе или другим
+пользователям, при запуске выводится предупреждение с рекомендацией
+`chmod 600`. На Windows используется ACL профиля пользователя.
 
 ## Клавиши
 
@@ -152,6 +229,22 @@ python3 main.py --offline
   прочитанным локально без сетевого запроса. При первой загрузке тела
   сервер помечается через `BODY[]`.
 
+### Платформы и зависимости
+
+- **Linux / antiX:** только стандартная библиотека Python, включая `curses`.
+- **Windows:** `windows-curses>=2.4.2` (колёса для Python 3.9–3.11) —
+  единственная сторонняя runtime-зависимость, и только на Windows. Она
+  ставится автоматически при `uv sync` по маркеру
+  `sys_platform == 'win32'`. Пакет основан на PDCurses, поддерживает
+  широкие символы и принудительно использует UTF-8, поэтому русский текст в
+  списке и теле письма отображается корректно.
+- Сборкой пакета занимается `uv_build`; это инструмент сборки, а не
+  runtime-зависимость.
+- Кроссплатформенный код UI вызывает только стандартный API `curses`
+  (`addnstr`, `getch`, `timeout`, `KEY_RESIZE` и т. п.). Если модуль
+  `curses` недоступен, выводится подсказка про `uv sync` / `windows-curses`,
+  а не traceback.
+
 ### Безопасность и устойчивость
 
 - `ssl.create_default_context()`: проверка сертификата и имени хоста.
@@ -175,25 +268,55 @@ python3 main.py --offline
 ## Структура проекта
 
 ```text
-pymail-lite/
-├── main.py              # CLI, жизненный цикл приложения, очистка ресурсов
-├── config.py            # загрузка/валидация config.json, пароль из env/getpass
-├── imap_client.py       # IMAP4_SSL, UID-поиск, заголовки, тела
-├── parser.py            # MIME/заголовки, HTML→текст, санитизация
-├── parser_loader.py     # обход встроенного stdlib-модуля parser в Python 3.9
-├── cache.py             # SQLite-кэш заголовков и тел
-├── ui_curses.py         # контроллер (без curses) + curses-интерфейс
+py-email-client/
+├── pyproject.toml       # uv-проект: Python 3.9–3.11, зависимости, entry points
+├── uv.lock              # зафиксированные версии зависимостей
+├── .python-version      # версия Python для uv (3.11)
+├── src/py_email_client/ # каноническая реализация (uv-пакет)
+│   ├── __init__.py
+│   ├── __main__.py
+│   ├── main.py          # CLI, жизненный цикл, очистка ресурсов
+│   ├── config.py        # config.json, пароль из env/getpass
+│   ├── imap_client.py   # IMAP4_SSL, UID-поиск, заголовки, тела
+│   ├── parser.py        # MIME/заголовки, HTML→текст, санитизация
+│   ├── parser_loader.py # совместимость со старым загрузчиком parser
+│   ├── cache.py         # SQLite-кэш заголовков и тел
+│   └── ui_curses.py     # контроллер (без curses) + curses-интерфейс
+├── main.py              # запуск `python3 main.py`; shim к пакету
+├── cache.py, config.py, imap_client.py, parser.py, parser_loader.py,
+│   ui_curses.py         # compat-shims: импорт возвращает модуль пакета
 ├── config.example.json
 ├── README.md
-└── tests/               # unittest-тесты, без сети и без реального терминала
+├── LICENSE
+└── tests/               # unittest-тесты, без внешней сети
 ```
 
-`parser_loader.py` нужен из-за особенности Python 3.9: в нём есть встроенный
-устаревший модуль `parser`, который имеет приоритет над файлом `parser.py` в
-`sys.path`. Загрузчик всегда выбирает именно наш `parser.py`; на Python
-3.10+ он просто использует обычный импорт, если тот указывает на наш модуль.
+Корневые `*.py` — тонкие совместимые обёртки: они добавляют `src` в
+`sys.path` и подменяют себя настоящим модулем `py_email_client.*`. Поэтому
+работают и старые команды вида `python3 main.py`, и импорты
+`from parser import extract_body` / `import imap_client` в существующих тестах.
+Канонический код при этом живёт в одном месте — `src/py_email_client/`.
+
+`parser.py` внутри пакета импортируется как `py_email_client.parser`, поэтому
+встроенный устаревший модуль `parser` в Python 3.9 не может его перекрыть.
+`parser_loader.load_parser_module()` остаётся совместимым помощником для
+старого кода и возвращает пакетный модуль.
+
+Entry points в `pyproject.toml`:
+
+```toml
+[project.scripts]
+py-email-client = "py_email_client.main:main"
+pymail-lite = "py_email_client.main:main"
+```
 
 ## Тесты
+
+```sh
+uv run python -m unittest discover -s tests -v
+```
+
+Без uv на Linux:
 
 ```sh
 python3 -m unittest discover -s tests -v
@@ -218,7 +341,15 @@ IMAP-ответы имитируются, есть также сквозной �
 
 ## Проверенная совместимость
 
-Код и тесты прогонялись на Python 3.9.25, 3.10.22, 3.11.15 и 3.14.7 (Windows,
-с эмулятором curses). На целевом Linux с настоящим `curses` дополнительных
-зависимостей не требуется. Целевой объём памяти — менее 40 МБ: приложение не
-держит в памяти тела всех писем и использует только stdlib.
+- Код и тесты проходят на Python 3.9.25, 3.10.22 и 3.11.15.
+- uv-окружение на Python 3.11.15 с `windows-curses 2.4.2` проверено под
+  Windows: `uv sync`, `uv run pymail-lite`, `uv run py-email-client`,
+  `uv run python -m py_email_client` и тесты.
+- Реальный curses-интерфейс под Windows проверялся в псевдоконсоли (ConPTY):
+  запуск, список писем, открытие письма, кириллица, прокрутка, изменение
+  размера окна и выход.
+- На Linux под настоящим `curses` запуск следует проверить на целевом
+  устройстве; сторонних зависимостей там не требуется.
+
+Целевой объём памяти — менее 40 МБ: приложение не держит в памяти тела всех
+писем.

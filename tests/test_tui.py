@@ -569,7 +569,7 @@ class TuiTests(unittest.TestCase):
 
     def test_run_ui_without_curses_raises_clean_ui_error(self):
         with mock.patch.object(ui_curses, "curses", None):
-            with self.assertRaises(ui_curses.UiError):
+            with self.assertRaises(ui_curses.UiError) as caught:
                 ui_curses.run_ui(
                     cache=self.cache,
                     client=None,
@@ -578,6 +578,8 @@ class TuiTests(unittest.TestCase):
                     mark_seen_on_open=False,
                     offline=True,
                 )
+        self.assertIn("windows-curses", str(caught.exception))
+        self.assertIn("uv sync", str(caught.exception))
 
 
 if __name__ == "__main__":

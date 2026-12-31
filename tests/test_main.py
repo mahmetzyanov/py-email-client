@@ -298,6 +298,8 @@ class MainTests(unittest.TestCase):
             code = main_module.main(["--config", self.config_path])
         self.assertEqual(code, 2)
         self.assertIn("curses", stderr.getvalue())
+        self.assertIn("windows-curses", stderr.getvalue())
+        self.assertIn("uv sync", stderr.getvalue())
         self.assertEqual(StubImapClient.instances, [])
         self.assertEqual(self.ui_calls, [])
 
