@@ -6,7 +6,6 @@ from datetime import datetime
 
 from .cache import CacheError, MailCache
 from .config import (
-    DEFAULT_CONFIG_PATH,
     ConfigError,
     get_imap_password,
     load_config,
@@ -22,21 +21,26 @@ def build_arg_parser():
         description="Lightweight terminal IMAP email reader (pymail-lite).",
     )
     parser.add_argument(
+        "--env-file",
         "--config",
-        default=DEFAULT_CONFIG_PATH,
+        dest="env_file",
+        default=None,
         metavar="PATH",
-        help="path to config.json (default: %(default)s)",
+        help=(
+            "path to the .env file (default: ./.env, then "
+            "~/.config/pymail-lite/.env); --config is accepted as an alias"
+        ),
     )
     parser.add_argument(
         "--mailbox",
         metavar="NAME",
-        help="override the mailbox from the config (for example INBOX)",
+        help="override PYMAIL_MAILBOX (for example INBOX)",
     )
     parser.add_argument(
         "--limit",
         type=int,
         metavar="N",
-        help="override fetch_limit (number of newest headers to load)",
+        help="override PYMAIL_FETCH_LIMIT (number of newest headers to load)",
     )
     parser.add_argument(
         "--offline",
@@ -54,7 +58,7 @@ def _interactive_terminal():
 
 
 def _load_and_validate(args):
-    config = load_config(args.config)
+    config = load_config(args.env_file)
     if args.mailbox is not None:
         config["mailbox"] = args.mailbox
     if args.limit is not None:

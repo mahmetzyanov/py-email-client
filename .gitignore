@@ -9,5 +9,8 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+.cache/
 
-config.json
+.env
+.env.*
+!.env.example

@@ -1,5 +1,4 @@
 import io
-import json
 import os
 import tempfile
 import unittest
@@ -12,18 +11,22 @@ from imap_client import ImapError
 from ui_curses import UiError
 
 
-def config_dict(cache_path):
-    return {
-        "imap_host": "imap.example.com",
-        "imap_port": 993,
-        "username": "user@example.com",
-        "password_env": "PYMAIL_PASS",
-        "mailbox": "INBOX",
-        "fetch_limit": 50,
-        "mark_seen_on_open": True,
-        "cache_db": cache_path,
-        "socket_timeout": 15,
-    }
+def env_text(cache_path):
+    return "".join(
+        "{}={}\n".format(name, value)
+        for name, value in (
+            ("PYMAIL_IMAP_HOST", "imap.example.com"),
+            ("PYMAIL_IMAP_PORT", "993"),
+            ("PYMAIL_USERNAME", "user@example.com"),
+            ("PYMAIL_PASSWORD_ENV", "PYMAIL_PASS"),
+            ("PYMAIL_PASS", "from-file"),
+            ("PYMAIL_MAILBOX", "INBOX"),
+            ("PYMAIL_FETCH_LIMIT", "50"),
+            ("PYMAIL_MARK_SEEN_ON_OPEN", "true"),
+            ("PYMAIL_CACHE_DB", cache_path),
+            ("PYMAIL_SOCKET_TIMEOUT", "15"),
+        )
+    )
 
 
 def header(uid, subject=None, seen=0):
@@ -93,11 +96,20 @@ class MainTests(unittest.TestCase):
         self.tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tempdir.cleanup)
         self.cache_path = os.path.join(self.tempdir.name, "mail.db")
-        self.config_path = os.path.join(self.tempdir.name, "config.json")
-        with open(self.config_path, "w", encoding="utf-8") as handle:
-            json.dump(config_dict(self.cache_path), handle)
+        self.env_path = os.path.join(self.tempdir.name, ".env")
+        with open(self.env_path, "w", encoding="utf-8") as handle:
+            handle.write(env_text(self.cache_path))
         if os.name == "posix":
-            os.chmod(self.config_path, 0o600)
+            os.chmod(self.env_path, 0o600)
+
+        clean_env = {
+            name: value
+            for name, value in os.environ.items()
+            if not name.startswith("PYMAIL_")
+        }
+        env_patcher = mock.patch.dict(os.environ, clean_env, clear=True)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
 
         StubImapClient.instances = []
         StubImapClient.search_result = []
@@ -167,7 +179,7 @@ class MainTests(unittest.TestCase):
             side_effect=AssertionError("offline must not ask for a password"),
         ):
             code = main_module.main(
-                ["--config", self.config_path, "--offline"]
+                ["--env-file", self.env_path, "--offline"]
             )
         self.assertEqual(code, 0)
         self.assertEqual(StubImapClient.instances, [])
@@ -192,8 +204,8 @@ class MainTests(unittest.TestCase):
         ]
         code = main_module.main(
             [
-                "--config",
-                self.config_path,
+                "--env-file",
+                self.env_path,
                 "--mailbox",
                 "Archive",
                 "--limit",
@@ -235,7 +247,7 @@ class MainTests(unittest.TestCase):
     def test_initial_network_error_still_opens_ui_with_error_status(self):
         self._prepopulate()
         StubImapClient.search_error = ImapError("server is unreachable")
-        code = main_module.main(["--config", self.config_path])
+        code = main_module.main(["--env-file", self.env_path])
         self.assertEqual(code, 0)
         call = self.ui_calls[0]
         self.assertEqual(call["initial_status"], "Error: server is unreachable")
@@ -251,7 +263,7 @@ class MainTests(unittest.TestCase):
     def test_header_error_after_search_is_reported_and_still_launches_ui(self):
         StubImapClient.search_result = ["1"]
         StubImapClient.header_error = ImapError("header fetch failed")
-        code = main_module.main(["--config", self.config_path])
+        code = main_module.main(["--env-file", self.env_path])
         self.assertEqual(code, 0)
         self.assertEqual(
             self.ui_calls[0]["initial_status"],
@@ -264,7 +276,7 @@ class MainTests(unittest.TestCase):
         with mock.patch.object(
             main_module, "get_imap_password", return_value=None
         ):
-            code = main_module.main(["--config", self.config_path])
+            code = main_module.main(["--env-file", self.env_path])
         self.assertEqual(code, 0)
         self.assertEqual(StubImapClient.instances, [])
         call = self.ui_calls[0]
@@ -283,7 +295,7 @@ class MainTests(unittest.TestCase):
         StubImapClient.headers = [header(1)]
         stderr = io.StringIO()
         with redirect_stderr(stderr):
-            code = main_module.main(["--config", self.config_path])
+            code = main_module.main(["--env-file", self.env_path])
         self.assertEqual(code, 2)
         self.assertIn("terminal failed", stderr.getvalue())
         client = StubImapClient.instances[0]
@@ -295,7 +307,7 @@ class MainTests(unittest.TestCase):
         with mock.patch.object(
             main_module, "curses_available", return_value=False
         ), redirect_stderr(io.StringIO()) as stderr:
-            code = main_module.main(["--config", self.config_path])
+            code = main_module.main(["--env-file", self.env_path])
         self.assertEqual(code, 2)
         self.assertIn("curses", stderr.getvalue())
         self.assertIn("windows-curses", stderr.getvalue())
@@ -307,7 +319,7 @@ class MainTests(unittest.TestCase):
         with mock.patch.object(
             main_module, "_interactive_terminal", return_value=False
         ), redirect_stderr(io.StringIO()) as stderr:
-            code = main_module.main(["--config", self.config_path])
+            code = main_module.main(["--env-file", self.env_path])
         self.assertEqual(code, 2)
         self.assertIn("interactive terminal", stderr.getvalue())
         self.assertEqual(StubImapClient.instances, [])
@@ -319,18 +331,18 @@ class MainTests(unittest.TestCase):
             "get_imap_password",
             side_effect=KeyboardInterrupt,
         ), redirect_stderr(io.StringIO()):
-            code = main_module.main(["--config", self.config_path])
+            code = main_module.main(["--env-file", self.env_path])
         self.assertEqual(code, 130)
         self.assertEqual(self.ui_calls, [])
         self.assertEqual(StubImapClient.instances, [])
 
-    def test_missing_config_returns_clean_error(self):
-        missing = os.path.join(self.tempdir.name, "does-not-exist.json")
+    def test_missing_env_file_returns_clean_error(self):
+        missing = os.path.join(self.tempdir.name, "does-not-exist.env")
         stderr = io.StringIO()
         with redirect_stderr(stderr):
-            code = main_module.main(["--config", missing])
+            code = main_module.main(["--env-file", missing])
         self.assertEqual(code, 2)
-        self.assertIn("Config file not found", stderr.getvalue())
+        self.assertIn("Environment file not found", stderr.getvalue())
         self.assertEqual(self.ui_calls, [])
         self.assertEqual(StubImapClient.instances, [])
 
@@ -338,7 +350,7 @@ class MainTests(unittest.TestCase):
         stderr = io.StringIO()
         with redirect_stderr(stderr):
             code = main_module.main(
-                ["--config", self.config_path, "--limit", "0"]
+                ["--env-file", self.env_path, "--limit", "0"]
             )
         self.assertEqual(code, 2)
         self.assertIn("fetch_limit", stderr.getvalue())
@@ -347,7 +359,7 @@ class MainTests(unittest.TestCase):
 
     def test_connect_error_is_reported_and_ui_still_launches(self):
         StubImapClient.connect_error = ImapError("TLS handshake failed")
-        code = main_module.main(["--config", self.config_path])
+        code = main_module.main(["--env-file", self.env_path])
         self.assertEqual(code, 0)
         self.assertEqual(
             self.ui_calls[0]["initial_status"],

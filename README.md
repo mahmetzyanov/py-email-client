@@ -5,8 +5,9 @@
 стандартная библиотека Python: без `rich`, `textual`, `urwid`, `aiohttp`,
 `beautifulsoup4` и прочих тяжёлых зависимостей.
 
-Поддерживаются Linux и Windows. На Linux сторонних зависимостей нет вообще;
-на Windows единственное исключение — небольшой пакет `windows-curses`, потому
+Поддерживаются Linux и Windows. Параметры подключения хранятся в `.env`
+(переменные `PYMAIL_*`). На Linux сторонних зависимостей нет вообще; на
+Windows единственное исключение — небольшой пакет `windows-curses`, потому
 что в Windows нет стандартного модуля `curses`. Им управляет `uv`.
 
 Целевые версии Python — **3.9–3.11**. Проект оформлен как uv-пакет
@@ -21,6 +22,8 @@
 - локальный кэш SQLite: повторное открытие уже прочитанного письма не требует
   сети;
 - офлайн-режим `--offline` для чтения кэша без единого сетевого запроса;
+- `.env`-файл без сторонних библиотек: комментарии, кавычки, `export`,
+  приоритет реальных переменных окружения над файлом;
 - безопасное декодирование MIME (UTF-8, windows-1251, KOI8-R, latin-1),
   облегчённая конвертация HTML в текст, удаление ANSI/управляющих
   последовательностей;
@@ -61,21 +64,21 @@ uv run --python 3.9 pymail-lite
 ### Linux / antiX
 
 ```sh
-mkdir -p ~/.config/pymail-lite
-cp config.example.json ~/.config/pymail-lite/config.json
-chmod 600 ~/.config/pymail-lite/config.json
+cp .env.example .env
+chmod 600 .env
+$EDITOR .env
 
-# отредактируйте host/username и при необходимости остальные поля
-$EDITOR ~/.config/pymail-lite/config.json
-
-# пароль НЕ хранится в config.json:
-export PYMAIL_PASS='ваш-пароль'
 uv run pymail-lite
 ```
 
+В `.env` нужно указать host, логин и пароль (см. ниже). Если оставить
+`PYMAIL_PASS` пустым, пароль будет запрошен через `getpass` при запуске.
 На Linux с Python 3.9–3.11 и встроенным `curses` можно обойтись без uv:
 `python3 main.py` (корневые модули — совместимые запускаторы, см. ниже).
-Путь по умолчанию: `~/.config/pymail-lite/config.json`.
+
+Основной `.env` лежит в корне проекта (рядом с `pyproject.toml`), поэтому он
+находится, даже если команда запущена из `src`. Если в корне его нет,
+приложение проверяет текущий каталог, затем `~/.config/pymail-lite/.env`.
 
 ### Windows
 
@@ -85,10 +88,8 @@ Terminal), а не в панели вывода IDE: curses нужен инте�
 PowerShell:
 
 ```powershell
-New-Item -ItemType Directory -Force "$HOME\.config\pymail-lite" | Out-Null
-Copy-Item config.example.json "$HOME\.config\pymail-lite\config.json"
-notepad "$HOME\.config\pymail-lite\config.json"
-$env:PYMAIL_PASS = 'ваш-пароль'
+Copy-Item .env.example .env
+notepad .env
 
 uv sync
 uv run pymail-lite
@@ -97,25 +98,29 @@ uv run pymail-lite
 cmd.exe:
 
 ```bat
-mkdir "%USERPROFILE%\.config\pymail-lite"
-copy config.example.json "%USERPROFILE%\.config\pymail-lite\config.json"
-notepad "%USERPROFILE%\.config\pymail-lite\config.json"
-set PYMAIL_PASS=ваш-пароль
+copy .env.example .env
+notepad .env
 
 uv sync
 uv run pymail-lite
 ```
 
-`~` в конфиге раскрывается в профиль пользователя, поэтому на Windows пути по
-умолчанию выглядят так:
+Отредактируйте `.env` в Блокноте и сохраните в UTF-8. Пароль можно вписать в
+`PYMAIL_PASS=` или оставить пустым и ввести при запуске. Тот же пароль можно
+задать реальной переменной PowerShell:
 
-- конфиг: `C:\Users\<user>\.config\pymail-lite\config.json`;
-- кэш: `C:\Users\<user>\.cache\pymail-lite\mail.db`.
+```powershell
+$env:PYMAIL_PASS = 'ваш-пароль'
+```
 
 `uv sync` на Windows автоматически устанавливает `windows-curses` из
 `pyproject.toml`. Если запустить приложение без него, оно завершится с
 подсказкой использовать `uv sync` / `uv run pymail-lite`. Проверка прав
 `chmod` на Windows не выполняется: файл наследует ACL профиля пользователя.
+
+`~` в `.env` раскрывается в профиль пользователя, поэтому путь кэша по
+умолчанию на Windows выглядит так:
+`C:\Users\<user>\.cache\pymail-lite\mail.db`.
 
 ### Офлайн-режим
 
@@ -133,49 +138,73 @@ python3 main.py --offline
 ### Параметры командной строки
 
 ```text
---config PATH    путь к config.json (по умолчанию ~/.config/pymail-lite/config.json)
---mailbox NAME   переопределить mailbox из конфига
+--env-file PATH  путь к .env (--config PATH принимается как старый alias)
+--mailbox NAME   переопределить mailbox из .env
 --limit N        переопределить fetch_limit
 --offline        не подключаться к IMAP, читать только кэш
 ```
 
-Если переменная окружения из `password_env` не задана или пуста, пароль
-запрашивается через `getpass` **до** запуска curses. Пароль никогда не
-записывается в конфиг, кэш или сообщения об ошибках. Ключ `"password"` в
-`config.json` игнорируется с предупреждением.
+Если `--env-file` не задан, сначала ищется `.env` в корне проекта (рядом с
+`pyproject.toml`), затем в текущем каталоге (если он другой), затем в
+`~/.config/pymail-lite/.env`. Если нет ни одного, выводится ошибка со списком
+проверенных путей и подсказкой скопировать `.env.example`.
 
-## Конфигурация
+## .env и параметры подключения
 
-Все перечисленные поля обязательны; неизвестные поля игнорируются.
+Пример файла — [.env.example](.env.example). Скопируйте его в `.env` и
+заполните. Используются только стандартные средства Python, без
+`python-dotenv`.
 
-```json
-{
-  "imap_host": "imap.example.com",
-  "imap_port": 993,
-  "username": "user@example.com",
-  "password_env": "PYMAIL_PASS",
-  "mailbox": "INBOX",
-  "fetch_limit": 50,
-  "mark_seen_on_open": true,
-  "cache_db": "~/.cache/pymail-lite/mail.db",
-  "socket_timeout": 15
-}
+```dotenv
+PYMAIL_IMAP_HOST=imap.example.com
+PYMAIL_IMAP_PORT=993
+PYMAIL_USERNAME=user@example.com
+PYMAIL_PASSWORD_ENV=PYMAIL_PASS
+PYMAIL_PASS=
+PYMAIL_MAILBOX=INBOX
+PYMAIL_FETCH_LIMIT=50
+PYMAIL_MARK_SEEN_ON_OPEN=true
+PYMAIL_CACHE_DB=~/.cache/pymail-lite/mail.db
+PYMAIL_SOCKET_TIMEOUT=15
 ```
 
-| Поле | Назначение |
+| Переменная | Назначение |
 |---|---|
-| `imap_host`, `imap_port` | адрес и порт IMAP4 over SSL (обычно 993) |
-| `username` | логин IMAP |
-| `password_env` | имя переменной окружения с паролем |
-| `mailbox` | ящик, например `INBOX` |
-| `fetch_limit` | сколько последних писем загружать и держать в памяти |
-| `mark_seen_on_open` | помечать письмо прочитанным при открытии |
-| `cache_db` | путь к SQLite-базе (`~` раскрывается) |
-| `socket_timeout` | таймаут сокета в секундах |
+| `PYMAIL_IMAP_HOST` | адрес IMAP-сервера |
+| `PYMAIL_IMAP_PORT` | порт IMAP4 over SSL (обычно 993) |
+| `PYMAIL_USERNAME` | логин IMAP |
+| `PYMAIL_PASSWORD_ENV` | имя переменной, в которой лежит пароль |
+| `PYMAIL_MAILBOX` | ящик, например `INBOX` |
+| `PYMAIL_FETCH_LIMIT` | сколько последних писем загружать и держать в памяти |
+| `PYMAIL_MARK_SEEN_ON_OPEN` | помечать письмо прочитанным при открытии |
+| `PYMAIL_CACHE_DB` | путь к SQLite-базе (`~` раскрывается) |
+| `PYMAIL_SOCKET_TIMEOUT` | таймаут сокета в секундах |
+| `PYMAIL_PASS` в примере | пароль, если его имя указано в `PYMAIL_PASSWORD_ENV` |
 
-На POSIX-системах, если файл конфигурации доступен группе или другим
-пользователям, при запуске выводится предупреждение с рекомендацией
-`chmod 600`. На Windows используется ACL профиля пользователя.
+Все переменные из таблицы, кроме собственно пароля, обязательны. Пароль
+необязателен: если его нет, он запрашивается через `getpass` **до** запуска
+curses. Пароль никогда не записывается в кэш или сообщения об ошибках.
+
+Особенности:
+
+- **Приоритет реального окружения.** Любая переменная `PYMAIL_*` из настоящего
+  окружения процесса перекрывает значение из `.env`. Это удобно для
+  CI/секретов: можно хранить в файле всё, кроме пароля, и передавать
+  `PYMAIL_PASS` только через окружение.
+- **Пароль в `.env`.** Если `PYMAIL_PASS` (или другая переменная, названная в
+  `PYMAIL_PASSWORD_ENV`) задан в `.env`, он используется; реальная переменная
+  окружения с тем же именем имеет приоритет. Пустое значение означает
+  запрос пароля.
+- **Формат.** Строки `KEY=VALUE`, пустые строки и комментарии `#`; допустим
+  префикс `export`; значения можно заключать в одинарные или двойные кавычки;
+  `#` начинает комментарий только после пробела (поэтому `abc#123` остаётся
+  паролем). Файл читается как UTF-8 (BOM допускается). Многострочные значения
+  не поддерживаются. В двойных кавычках распознаются только `\\` и `\"`,
+  поэтому Windows-пути вроде `C:\Users\name` не портятся.
+- **Права.** На POSIX при слишком открытых правах выводится предупреждение с
+  рекомендацией `chmod 600 .env`. На Windows файл наследует ACL профиля.
+- `.env` уже добавлен в `.gitignore`; не коммитьте его. В репозитории лежит
+  только `.env.example` без секретов.
 
 ## Клавиши
 
@@ -272,11 +301,12 @@ py-email-client/
 ├── pyproject.toml       # uv-проект: Python 3.9–3.11, зависимости, entry points
 ├── uv.lock              # зафиксированные версии зависимостей
 ├── .python-version      # версия Python для uv (3.11)
+├── .env.example         # шаблон параметров подключения; .env не коммитится
 ├── src/py_email_client/ # каноническая реализация (uv-пакет)
 │   ├── __init__.py
 │   ├── __main__.py
 │   ├── main.py          # CLI, жизненный цикл, очистка ресурсов
-│   ├── config.py        # config.json, пароль из env/getpass
+│   ├── config.py        # разбор и валидация .env, пароль из env/getpass
 │   ├── imap_client.py   # IMAP4_SSL, UID-поиск, заголовки, тела
 │   ├── parser.py        # MIME/заголовки, HTML→текст, санитизация
 │   ├── parser_loader.py # совместимость со старым загрузчиком parser
@@ -285,7 +315,6 @@ py-email-client/
 ├── main.py              # запуск `python3 main.py`; shim к пакету
 ├── cache.py, config.py, imap_client.py, parser.py, parser_loader.py,
 │   ui_curses.py         # compat-shims: импорт возвращает модуль пакета
-├── config.example.json
 ├── README.md
 ├── LICENSE
 └── tests/               # unittest-тесты, без внешней сети
@@ -325,15 +354,15 @@ python3 -m unittest discover -s tests -v
 Тесты не обращаются к внешним серверам и не требуют реального терминала:
 IMAP-ответы имитируются, есть также сквозной тест через настоящий `imaplib`
 к мини-серверу на `127.0.0.1`, а curses-рендерер проверяется через небольшой
-встроенный эмулятор экрана. Покрыты парсер, кэш, конфиг, IMAP-клиент,
-контроллер, клавиатурные сценарии, прокрутка, изменение размера и не-UTF-8
-вывод.
+встроенный эмулятор экрана. Покрыты загрузка и валидация `.env`, кэш,
+IMAP-клиент, контроллер, клавиатурные сценарии, прокрутка, изменение размера
+и не-UTF-8 вывод.
 
 ## Ограничения MVP
 
 - только чтение: отправки, удаления и управления папками нет;
 - вложения не сохраняются;
-- за один запуск используется один ящик (`--mailbox` / `mailbox`);
+- за один запуск используется один ящик (`--mailbox` / `PYMAIL_MAILBOX`);
 - обновление списка ручное (`r`), IDLE/push не поддерживается;
 - имена ящиков и логины с не-ASCII символами не поддерживаются (IMAP требует
   modified UTF-7; в MVP его нет);
@@ -345,9 +374,9 @@ IMAP-ответы имитируются, есть также сквозной �
 - uv-окружение на Python 3.11.15 с `windows-curses 2.4.2` проверено под
   Windows: `uv sync`, `uv run pymail-lite`, `uv run py-email-client`,
   `uv run python -m py_email_client` и тесты.
-- Реальный curses-интерфейс под Windows проверялся в псевдоконсоли (ConPTY):
-  запуск, список писем, открытие письма, кириллица, прокрутка, изменение
-  размера окна и выход.
+- Реальный curses-интерфейс под Windows проверялся в псевдоконсоли (ConPTY)
+  с загрузкой параметров из `.env`: запуск, список писем, открытие письма,
+  кириллица, прокрутка, изменение размера окна и выход.
 - На Linux под настоящим `curses` запуск следует проверить на целевом
   устройстве; сторонних зависимостей там не требуется.
 
