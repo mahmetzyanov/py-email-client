@@ -16,6 +16,17 @@ from .cache import CacheError
 from .imap_client import ImapError
 from .parser import EMPTY_BODY, clean_inline_text, sanitize_terminal_text
 
+
+UNAVAILABLE_BODY = "(message body unavailable)"
+
+# Split orientation thresholds.  100 columns is the minimum target terminal;
+# narrower terminals get stacked panes, and very small screens fall back to a
+# single active pane so the UI stays usable.
+SPLIT_COLUMNS_MIN_WIDTH = 100
+SPLIT_COLUMNS_MIN_HEIGHT = 12
+SPLIT_ROWS_MIN_WIDTH = 40
+SPLIT_ROWS_MIN_HEIGHT = 16
+
 try:  # pragma: no cover - availability differs by platform
     import curses
 except ImportError:  # pragma: no cover
@@ -413,14 +424,27 @@ class MailController:
         return True
 
     # -- reader --------------------------------------------------------
-    def open_index(self, index):
-        """Open a message from cache, or lazily fetch it if it is not cached.
+    def open_index(self, index, focus=True):
+        """Load a message from cache, or lazily fetch it if it is not cached.
 
-        Returns True only when the reader view was entered.  On any failure
-        the previous view/selection is preserved and ``status`` explains why.
-        Cached bodies never cause a network call, even when the client is
-        online.
+        ``focus=True`` (the default) opens the message for reading and moves
+        keyboard focus to the reader.  ``focus=False`` loads the same data for
+        the split preview pane while leaving focus in the list.  On a focus
+        failure the previous view/selection is preserved; a preview failure
+        keeps the pane aligned with the list selection and shows a placeholder
+        body while ``status`` explains the reason.  Cached bodies never cause a
+        network call, even when the client is online.
         """
+        ok = self._open_index(index, focus)
+        if not ok and not focus:
+            if isinstance(index, int) and 0 <= index < len(self.messages):
+                self.selected = index
+                self.reader_message = dict(self.messages[index])
+                self.reader_body = UNAVAILABLE_BODY
+        return ok
+
+    def _open_index(self, index, focus):
+        """Implementation of :meth:`open_index`; returns True on success."""
         if not isinstance(index, int) or not 0 <= index < len(self.messages):
             self.status = "No message selected"
             return False
@@ -484,13 +508,19 @@ class MailController:
                     warning = "Cache update failed: " + short_error_text(exc)
 
         self.selected = index
-        self.view = "reader"
+        if focus:
+            self.view = "reader"
         self.reader_message = dict(message)
         self.reader_body = body if body else EMPTY_BODY
         self.status = "Message {}/{}".format(index + 1, len(self.messages))
         if warning:
             self.status += " | " + warning
         return True
+
+    def clear_reader(self):
+        """Forget the displayed message (for example after the list is empty)."""
+        self.reader_message = None
+        self.reader_body = EMPTY_BODY
 
     def move_reader(self, delta):
         """Switch to the next/previous message without returning to the list."""
@@ -519,7 +549,7 @@ class MailController:
 
 
 class MailTUI:
-    """Two-view curses UI (list + reader) around :class:`MailController`."""
+    """Split-pane curses UI (list + reader) around :class:`MailController`."""
 
     POLL_MS = 500
 
@@ -536,6 +566,8 @@ class MailTUI:
         self.reader_header_lines = []
         self.reader_width = None
         self._reader_uid = None
+        self._reader_signature = None
+        self._pending_preview = False
         self._running = True
 
     # -- lifecycle -----------------------------------------------------
@@ -543,9 +575,13 @@ class MailTUI:
         self.stdscr = stdscr
         self._init_screen()
         self._read_size()
-        # Normally the controller starts in list view.  If a caller already
-        # opened a message, build the reader's wrapped state before first draw.
-        self._sync_reader("list", None)
+        self._sync_reader()
+        if (
+            self._layout_mode() != "single"
+            and self.controller.messages
+            and not self._preview_matches_selection()
+        ):
+            self._pending_preview = True
         while self._running:
             try:
                 self._draw()
@@ -554,6 +590,19 @@ class MailTUI:
                 # the size and repaint; never let it escape curses.wrapper.
                 self._handle_resize()
                 continue
+
+            if self._pending_preview:
+                # Initial/resize previews are loaded only after the UI has
+                # painted, so the user sees the list immediately.  The same
+                # controller path is used for key-driven previews.
+                self._pending_preview = False
+                if (
+                    self._layout_mode() != "single"
+                    and self.controller.messages
+                ):
+                    self._preview_selected(announce=True)
+                    self._sync_reader()
+                    continue
 
             try:
                 key = self.stdscr.getch()
@@ -630,9 +679,15 @@ class MailTUI:
             self.stdscr.clearok(True)
         except curses.error:
             pass
-        if self.controller.view == "reader":
+        if self.controller.reader_message is not None:
             self._rewrap_reader()
             self._clamp_reader_scroll()
+        if (
+            self._layout_mode() != "single"
+            and self.controller.messages
+            and not self._preview_matches_selection()
+        ):
+            self._pending_preview = True
 
     # -- geometry ------------------------------------------------------
     def _content_area(self):
@@ -640,25 +695,134 @@ class MailTUI:
         bottom_h = 1 if self.h >= 2 else 0
         return top_h, max(0, self.h - top_h - bottom_h)
 
-    def _reader_layout(self):
-        """Return ``(content_top, content_h, header_h, body_h)``."""
+    def _layout_mode(self):
+        """Return ``columns``, ``rows`` or ``single`` for the current size."""
+        if (
+            self.w >= SPLIT_COLUMNS_MIN_WIDTH
+            and self.h >= SPLIT_COLUMNS_MIN_HEIGHT
+        ):
+            return "columns"
+        if (
+            self.w >= SPLIT_ROWS_MIN_WIDTH
+            and self.h >= SPLIT_ROWS_MIN_HEIGHT
+        ):
+            return "rows"
+        return "single"
+
+    def _pane_layout(self):
+        """Return pane rectangles and title positions for the current mode.
+
+        Coordinates are absolute screen cells.  ``list_h`` is the number of
+        list rows available after the pane title; ``reader_h`` is the reader
+        area available after its pane title (it still contains the sticky
+        message headers and the body).
+        """
         content_top, content_h = self._content_area()
+        mode = self._layout_mode()
+        layout = {
+            "mode": mode,
+            "content_top": content_top,
+            "content_h": content_h,
+            "divider_kind": None,
+            "divider_x": None,
+            "divider_y": None,
+            "divider_h": 0,
+        }
+
+        if mode == "columns":
+            list_w = max(48, min(60, (self.w * 2) // 5))
+            reader_x = list_w + 1
+            reader_w = max(0, self.w - reader_x)
+            body_h = max(0, content_h - 1)
+            layout.update(
+                {
+                    "list_title": (0, content_top, list_w),
+                    "list_x": 0,
+                    "list_y": content_top + 1,
+                    "list_w": list_w,
+                    "list_h": body_h,
+                    "reader_title": (reader_x, content_top, reader_w),
+                    "reader_x": reader_x,
+                    "reader_y": content_top + 1,
+                    "reader_w": reader_w,
+                    "reader_h": body_h,
+                    "divider_kind": "columns",
+                    "divider_x": list_w,
+                    "divider_y": content_top,
+                    "divider_h": content_h,
+                }
+            )
+        elif mode == "rows":
+            list_h = max(4, (content_h * 2) // 5)
+            list_h = min(list_h, max(0, content_h - 3))
+            divider_y = content_top + list_h
+            reader_title_y = divider_y + 1
+            layout.update(
+                {
+                    "list_title": (0, content_top, self.w),
+                    "list_x": 0,
+                    "list_y": content_top + 1,
+                    "list_w": self.w,
+                    "list_h": max(0, list_h - 1),
+                    "reader_title": (0, reader_title_y, self.w),
+                    "reader_x": 0,
+                    "reader_y": reader_title_y + 1,
+                    "reader_w": self.w,
+                    "reader_h": max(0, content_h - list_h - 2),
+                    "divider_kind": "rows",
+                    "divider_x": 0,
+                    "divider_y": divider_y,
+                    "divider_h": 1,
+                }
+            )
+        else:
+            layout.update(
+                {
+                    "list_title": None,
+                    "list_x": 0,
+                    "list_y": content_top,
+                    "list_w": self.w,
+                    "list_h": content_h,
+                    "reader_title": None,
+                    "reader_x": 0,
+                    "reader_y": content_top,
+                    "reader_w": self.w,
+                    "reader_h": content_h,
+                }
+            )
+        return layout
+
+    def _reader_header_body(self, available_h):
+        """Split an available reader height into sticky header and body rows."""
+        available_h = max(0, available_h)
         header_h = 0
-        if self.controller.view == "reader" and content_h > 0:
-            if content_h >= 2:
-                # Reserve at least one line for the body so a tall header can
-                # never make the reader's content completely invisible.
-                header_h = min(len(self.reader_header_lines), content_h - 1)
-            else:
-                header_h = 0
-        body_h = max(0, content_h - header_h)
-        return content_top, content_h, header_h, body_h
+        if (
+            self.controller.reader_message is not None
+            and available_h >= 2
+        ):
+            # Reserve at least one line for the body so a tall header can
+            # never make the message text completely invisible.
+            header_h = min(len(self.reader_header_lines), available_h - 1)
+        return header_h, max(0, available_h - header_h)
 
     def _list_rows(self):
-        return self._content_area()[1]
+        return max(1, self._pane_layout()["list_h"])
 
     def _reader_body_height(self):
-        return self._reader_layout()[3]
+        layout = self._pane_layout()
+        return self._reader_header_body(layout["reader_h"])[1]
+
+    def _preview_matches_selection(self):
+        """True when the preview pane already belongs to the selected message."""
+        controller = self.controller
+        if not controller.messages:
+            return controller.reader_message is None
+        if controller.reader_message is None:
+            return False
+        index = max(0, min(controller.selected, len(controller.messages) - 1))
+        selected_uid = str(controller.messages[index].get("uid", ""))
+        reader_uid = str(controller.reader_message.get("uid", ""))
+        return bool(selected_uid) and selected_uid == reader_uid
 
     def _rewrap_reader(self):
         message = self.controller.reader_message
@@ -667,7 +831,7 @@ class MailTUI:
             self.reader_body_lines = []
             self.reader_width = None
             return
-        width = max(1, self.w - 2)
+        width = max(1, self._pane_layout()["reader_w"] - 2)
         self.reader_header_lines = build_reader_header_lines(message, width)
         self.reader_body_lines = wrap_body(self.controller.reader_body, width)
         self.reader_width = width
@@ -700,43 +864,49 @@ class MailTUI:
 
     # -- key handling --------------------------------------------------
     def _handle_key(self, key):
-        controller = self.controller
-        previous_view = controller.view
-        previous_uid = self._reader_uid
-        if controller.view == "list":
+        if self.controller.view == "list":
             self._handle_list_key(key)
         else:
             self._handle_reader_key(key)
-        self._sync_reader(previous_view, previous_uid)
+        self._sync_reader()
 
     def _handle_list_key(self, key):
         controller = self.controller
         messages = controller.messages
-        rows = max(1, self._list_rows())
+        rows = self._list_rows()
+        previous_selected = controller.selected
+        moved = False
 
         if key in (ord("j"), curses.KEY_DOWN):
             if messages:
                 controller.selected = min(
                     len(messages) - 1, controller.selected + 1
                 )
+            moved = True
         elif key in (ord("k"), curses.KEY_UP):
             controller.selected = max(0, controller.selected - 1)
+            moved = True
         elif key in (ord("g"), curses.KEY_HOME):
             controller.selected = 0
+            moved = True
         elif key in (ord("G"), curses.KEY_END):
             controller.selected = max(0, len(messages) - 1)
+            moved = True
         elif key == curses.KEY_NPAGE:
             if messages:
                 controller.selected = min(
                     len(messages) - 1, controller.selected + rows
                 )
+            moved = True
         elif key == curses.KEY_PPAGE:
             controller.selected = max(0, controller.selected - rows)
+            moved = True
         elif key in (
             curses.KEY_ENTER,
             10,
             13,
             ord("l"),
+            ord("\t"),
             curses.KEY_RIGHT,
         ):
             if messages:
@@ -748,6 +918,22 @@ class MailTUI:
             self._refresh_with_loading()
         elif key == ord("q"):
             self._running = False
+
+        if moved and controller.selected != previous_selected:
+            # Keep the preview in sync with the highlighted row.  In the
+            # single-pane fallback the hidden message is loaded only when the
+            # user actually moves focus into the reader.
+            self._preview_selected(announce=True)
+
+    def _preview_selected(self, announce=True):
+        """Load the selected message body for the preview pane, if visible."""
+        controller = self.controller
+        if self._layout_mode() == "single" or not controller.messages:
+            return False
+        index = max(0, min(controller.selected, len(controller.messages) - 1))
+        if announce and not controller.offline:
+            self._announce_loading("Loading message...")
+        return controller.open_index(index, focus=False)
 
     def _handle_reader_key(self, key):
         controller = self.controller
@@ -767,24 +953,59 @@ class MailTUI:
             if controller.selected > 0:
                 self._announce_loading("Loading previous message...")
             controller.move_reader(-1)
-        elif key in (ord("q"), ord("h"), curses.KEY_LEFT, 27):
+        elif key in (
+            ord("q"),
+            ord("h"),
+            ord("\t"),
+            curses.KEY_LEFT,
+            27,
+        ):
             controller.return_to_list()
 
-    def _sync_reader(self, previous_view, previous_uid):
+    def _reader_signature_for(self, message):
+        return (
+            str(message.get("uid", "")),
+            self.controller.reader_body,
+            message.get("sender"),
+            message.get("recipient"),
+            message.get("subject"),
+            message.get("date_str"),
+            message.get("has_attachments"),
+        )
+
+    def _sync_reader(self):
         controller = self.controller
-        if controller.view == "reader" and controller.reader_message is not None:
-            uid = str(controller.reader_message.get("uid", ""))
-            if self._reader_uid != uid or previous_view != "reader":
-                self._reader_uid = uid
-                self.reader_scroll = 0
-                self._rewrap_reader()
-            # A failed next/previous keeps the same message and scroll offset.
-        else:
+        message = controller.reader_message
+        if message is None:
             self._reader_uid = None
+            self._reader_signature = None
             self.reader_header_lines = []
             self.reader_body_lines = []
             self.reader_width = None
             self.reader_scroll = 0
+            return
+
+        signature = self._reader_signature_for(message)
+        if signature != self._reader_signature:
+            old_uid = self._reader_uid
+            old_body = (
+                self._reader_signature[1]
+                if self._reader_signature is not None
+                else None
+            )
+            new_uid = signature[0]
+            self._reader_uid = new_uid
+            self._reader_signature = signature
+            if old_uid != new_uid or old_body != signature[1]:
+                self.reader_scroll = 0
+            self._rewrap_reader()
+            self._clamp_reader_scroll()
+        elif self.reader_width != max(
+            1, self._pane_layout()["reader_w"] - 2
+        ):
+            # A resize between two _sync_reader() calls.
+            self._rewrap_reader()
+            self._clamp_reader_scroll()
 
     def _scroll_reader(self, delta):
         if not self.reader_body_lines:
@@ -807,12 +1028,20 @@ class MailTUI:
     def _open_with_loading(self, index):
         if not self.controller.offline:
             self._announce_loading("Loading message...")
-        self.controller.open_index(index)
+        self.controller.open_index(index, focus=True)
 
     def _refresh_with_loading(self):
         if not self.controller.offline and self.controller.client is not None:
             self._announce_loading("Refreshing...")
         self.controller.refresh()
+        if not self.controller.messages:
+            self.controller.clear_reader()
+            self._pending_preview = False
+        elif (
+            self._layout_mode() != "single"
+            and not self._preview_matches_selection()
+        ):
+            self._pending_preview = True
 
     # -- drawing -------------------------------------------------------
     def _put(self, y, x, text, attr=0, max_width=None):
@@ -845,11 +1074,17 @@ class MailTUI:
             self._draw_top_bar()
         if self.h >= 2:
             self._draw_bottom_bar()
-        if self.h >= 3:
-            if self.controller.view == "list":
-                self._draw_list()
+        layout = self._pane_layout()
+        if layout["content_h"] > 0:
+            if layout["mode"] == "single":
+                if self.controller.view == "list":
+                    self._draw_list_pane(layout)
+                else:
+                    self._draw_reader_pane(layout)
             else:
-                self._draw_reader()
+                self._draw_split_chrome(layout)
+                self._draw_list_pane(layout)
+                self._draw_reader_pane(layout)
         self.stdscr.refresh()
 
     def _draw_top_bar(self):
@@ -864,10 +1099,75 @@ class MailTUI:
         row = fit_text(text, self.w, pad=True)
         self._put(0, 0, row, curses.A_REVERSE)
 
+    def _draw_split_chrome(self, layout):
+        """Draw pane titles and the divider between the two panes."""
+        mode = layout["mode"]
+        if mode == "columns":
+            for y in range(
+                layout["divider_y"],
+                layout["divider_y"] + layout["divider_h"],
+            ):
+                self._put(
+                    y,
+                    layout["divider_x"],
+                    "|",
+                    curses.A_BOLD,
+                    1,
+                )
+        elif mode == "rows":
+            self._put(
+                layout["divider_y"],
+                0,
+                "-" * self.w,
+                curses.A_BOLD,
+                self.w,
+            )
+
+        if layout["list_title"] is not None:
+            x, y, width = layout["list_title"]
+            self._draw_pane_title(
+                x,
+                y,
+                width,
+                self._list_title_text(),
+                self.controller.view == "list",
+            )
+        if layout["reader_title"] is not None:
+            x, y, width = layout["reader_title"]
+            self._draw_pane_title(
+                x,
+                y,
+                width,
+                self._reader_title_text(),
+                self.controller.view == "reader",
+            )
+
+    def _draw_pane_title(self, x, y, width, text, focused):
+        attr = curses.A_REVERSE if focused else curses.A_BOLD
+        self._put(y, x, fit_text(text, width, pad=True), attr, width)
+
+    def _list_title_text(self):
+        controller = self.controller
+        return "LIST | {} ({})".format(
+            clean_inline_text(controller.mailbox),
+            len(controller.messages),
+        )
+
+    def _reader_title_text(self):
+        controller = self.controller
+        if not controller.messages:
+            return "READER | (no message)"
+        index = max(
+            0, min(controller.selected, len(controller.messages) - 1)
+        )
+        return "READER | Message {}/{}".format(
+            index + 1, len(controller.messages)
+        )
+
     def _draw_bottom_bar(self):
         if self.controller.view == "list":
             hints = (
-                "j/k g/G PgUp/PgDn move | Enter open | r refresh | q quit"
+                "j/k g/G PgUp/PgDn move | Enter/Tab read | r refresh | q quit"
             )
         else:
             body_h = self._reader_body_height()
@@ -884,15 +1184,23 @@ class MailTUI:
                 )
             hints = (
                 indicator
-                + " | j/k scroll | Space/b page | n/p next/prev | q list"
+                + " | j/k scroll | Space/b page | n/p next/prev | q/Tab list"
             )
         row = fit_text(hints, self.w, pad=True)
         self._put(self.h - 1, 0, row, curses.A_REVERSE)
 
-    def _draw_list(self):
+    def _draw_list_pane(self, layout):
         controller = self.controller
-        content_top, content_h = self._content_area()
-        self._ensure_selection_visible(content_h)
+        if layout["mode"] == "single" and controller.view != "list":
+            return
+        list_x = layout["list_x"]
+        list_y = layout["list_y"]
+        list_w = layout["list_w"]
+        list_h = layout["list_h"]
+        if list_w <= 0 or list_h <= 0:
+            return
+
+        self._ensure_selection_visible(list_h)
         messages = controller.messages
         if not messages:
             lines = ["No messages loaded"]
@@ -904,47 +1212,76 @@ class MailTUI:
                 lines.append("Press r to refresh.")
             else:
                 lines.append("Not connected - press r to retry.")
-            start = content_top + max(0, (content_h - len(lines)) // 2)
+            start = list_y + max(0, (list_h - len(lines)) // 2)
             for offset, line in enumerate(lines):
-                if offset >= content_h:
+                if offset >= list_h:
                     break
                 self._put(
                     start + offset,
+                    list_x,
+                    _center_line(line, list_w),
                     0,
-                    _center_line(line, self.w),
-                    0,
-                    self.w,
+                    list_w,
                 )
             return
 
-        for row_index in range(content_h):
+        for row_index in range(list_h):
             message_index = self.top + row_index
             if message_index >= len(messages):
                 break
-            row = format_message_row(messages[message_index], self.w)
-            if len(row) < self.w:
-                row = row + " " * (self.w - len(row))
+            row = format_message_row(messages[message_index], list_w)
+            if len(row) < list_w:
+                row = row + " " * (list_w - len(row))
             attr = (
                 curses.A_REVERSE
                 if message_index == controller.selected
                 else 0
             )
-            self._put(content_top + row_index, 0, row, attr, self.w)
+            self._put(
+                list_y + row_index, list_x, row, attr, list_w
+            )
 
-    def _draw_reader(self):
-        message = self.controller.reader_message
-        if message is None:
+    def _draw_reader_pane(self, layout):
+        controller = self.controller
+        if layout["mode"] == "single" and controller.view != "reader":
             return
-        content_top, _content_h, header_h, body_h = self._reader_layout()
+        reader_x = layout["reader_x"]
+        reader_y = layout["reader_y"]
+        reader_w = layout["reader_w"]
+        reader_h = layout["reader_h"]
+        if reader_w <= 0 or reader_h <= 0:
+            return
+
+        message = controller.reader_message
+        if message is None:
+            lines = (
+                ["Loading message..."]
+                if controller.messages
+                else ["No messages loaded"]
+            )
+            start = reader_y + max(0, (reader_h - len(lines)) // 2)
+            for offset, line in enumerate(lines):
+                if offset >= reader_h:
+                    break
+                self._put(
+                    start + offset,
+                    reader_x,
+                    _center_line(line, reader_w),
+                    0,
+                    reader_w,
+                )
+            return
+
+        header_h, body_h = self._reader_header_body(reader_h)
         self._clamp_reader_scroll()
-        width = max(1, self.w - 2)
-        x = 1 if self.w >= 3 else 0
+        width = max(1, reader_w - 2)
+        x = reader_x + (1 if reader_w >= 3 else 0)
 
         header_limit = min(header_h, len(self.reader_header_lines))
         for index in range(header_limit):
             line, bold = self.reader_header_lines[index]
             line = line[:width]
-            y = content_top + index
+            y = reader_y + index
             label = line[: min(bold, len(line))]
             rest = line[len(label) :]
             if label:
@@ -952,7 +1289,7 @@ class MailTUI:
             if rest:
                 self._put(y, x + len(label), rest, 0, width - len(label))
 
-        body_top = content_top + header_h
+        body_top = reader_y + header_h
         for row_index in range(body_h):
             line_index = self.reader_scroll + row_index
             if line_index >= len(self.reader_body_lines):
@@ -964,7 +1301,6 @@ class MailTUI:
                 0,
                 width,
             )
-
 
 # ---------------------------------------------------------------------------
 # Public entry point

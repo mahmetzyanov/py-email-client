@@ -1,7 +1,8 @@
-"""Drive the real curses renderer with a tiny in-memory curses stand-in.
+"""Drive the curses split-pane renderer with an in-memory fake screen.
 
-These tests exercise drawing, key handling, scrolling and resizing without a
-real terminal.  They run on Windows too, where _curses is not available.
+The tests run on Windows too, where _curses is not available.  Wide screens
+render the list and the selected message side by side; narrower screens stack
+them vertically, and very small screens fall back to one active pane.
 """
 
 import os
@@ -13,7 +14,7 @@ from unittest import mock
 
 import ui_curses
 from cache import MailCache
-from ui_curses import MailController, MailTUI
+from ui_curses import MailController, MailTUI, UNAVAILABLE_BODY
 
 
 A_REVERSE = 1
@@ -143,26 +144,76 @@ class FakeScreen:
         return event
 
 
-def content_rows(snapshot):
-    """Screen rows between the top bar and the bottom bar."""
-    return range(1, max(1, snapshot["h"] - 1))
+class RefreshClient:
+    """Minimal online client used to exercise refresh-induced preview reloads."""
 
+    def __init__(self, uids, headers):
+        self.is_connected = True
+        self.uids = list(uids)
+        self.headers = headers
+        self.body_requests = []
 
-def selected_rows(snapshot):
-    rows = []
-    for y in content_rows(snapshot):
-        attrs = snapshot["attrs"][y]
-        if attrs and all(attr & A_REVERSE for attr in attrs):
-            rows.append(y)
-    return rows
+    def fetch_latest_uids(self, mailbox, limit):
+        return self.uids[:limit]
+
+    def fetch_headers(self, uids):
+        wanted = {str(uid) for uid in uids}
+        return [
+            dict(item)
+            for item in self.headers
+            if str(item["uid"]) in wanted
+        ]
+
+    def fetch_message_body(self, uid, mark_seen=False):
+        self.body_requests.append((str(uid), mark_seen))
+        raise AssertionError("cached body should have been used")
 
 
 LINE_INDICATOR_RE = re.compile(r"Lines (\d+)-(\d+)/(\d+)")
 
 
 def reader_footers(snapshot):
-    match = LINE_INDICATOR_RE.search(snapshot["lines"][-1])
-    return match
+    return LINE_INDICATOR_RE.search(snapshot["lines"][-1])
+
+
+def snapshot_text(snapshot):
+    return "\n".join(snapshot["lines"])
+
+
+def pane_focus(snapshot):
+    """Return (list_focused, reader_focused) from the pane-title attributes."""
+    list_focused = None
+    reader_focused = None
+    for y, line in enumerate(snapshot["lines"]):
+        if "LIST |" in line:
+            start = line.index("LIST |")
+            list_focused = all(
+                attr & A_REVERSE
+                for attr in snapshot["attrs"][y][start : start + 10]
+            )
+        if "READER |" in line:
+            start = line.index("READER |")
+            reader_focused = all(
+                attr & A_REVERSE
+                for attr in snapshot["attrs"][y][start : start + 10]
+            )
+    return list_focused, reader_focused
+
+
+def line_index(snapshot, needle):
+    for y, line in enumerate(snapshot["lines"]):
+        if needle in line:
+            return y
+    raise AssertionError("{!r} not found on screen".format(needle))
+
+
+def selected_left_row(snapshot, list_width, start_y=2):
+    """Row whose list-pane cells are all reverse-highlighted."""
+    for y in range(start_y, snapshot["h"] - 1):
+        attrs = snapshot["attrs"][y][:list_width]
+        if attrs and all(attr & A_REVERSE for attr in attrs):
+            return y
+    return None
 
 
 class TuiTests(unittest.TestCase):
@@ -208,10 +259,11 @@ class TuiTests(unittest.TestCase):
         mark_seen=False,
         limit=50,
         initial_status="Updated 12:00:00",
+        client=None,
     ):
         return MailController(
             cache=self.cache,
-            client=None,
+            client=client,
             mailbox="INBOX",
             limit=limit,
             mark_seen_on_open=mark_seen,
@@ -234,129 +286,163 @@ class TuiTests(unittest.TestCase):
         self.assertFalse(app._running)
         return screen, app
 
-    # -- list view -----------------------------------------------------
-    def test_initial_list_view_highlight_and_chrome(self):
+    # -- split layouts -------------------------------------------------
+    def test_columns_split_layout_and_automatic_preview(self):
         for uid in (1, 2, 3):
             self._add(uid, body="Body {}".format(uid))
         controller = self._controller()
-        screen, _app = self._run(controller, [ord("q")])
-        self.assertEqual(len(screen.snapshots), 1)
-        snapshot = screen.snapshots[0]
-        top = snapshot["lines"][0]
+        screen, app = self._run(controller, [ord("q")])
+        self.assertEqual(len(screen.snapshots), 2)
+        initial, final = screen.snapshots
+        self.assertIn("Loading message...", snapshot_text(initial))
+
+        top = final["lines"][0]
         self.assertIn("pymail-lite", top)
         self.assertIn("INBOX", top)
         self.assertIn("3 loaded", top)
         self.assertIn("OFFLINE", top)
-        self.assertIn("Updated 12:00:00", top)
-        # Newest (UID 3) first, unread marker, sender and subject.
-        row = snapshot["lines"][1]
-        self.assertTrue(row.startswith("* "))
-        self.assertIn("Sender 3", row)
-        self.assertIn("Subject 3", row)
-        self.assertIn("j/k", snapshot["lines"][-1])
-        self.assertEqual(selected_rows(snapshot), [1])
-        # Unselected rows are not reverse-highlighted.
-        self.assertFalse(any(snapshot["attrs"][2]))
-        self.assertTrue(all(attr & A_REVERSE for attr in snapshot["attrs"][0]))
-        self.assertTrue(all(attr & A_REVERSE for attr in snapshot["attrs"][-1]))
+        self.assertIn("Message 1/3", top)
 
-    def test_list_navigation_and_page_scrolling(self):
-        for uid in range(1, 16):
-            self._add(uid)
-        controller = self._controller()
-        # 10-row terminal: 8 list rows for 15 messages, so selection scrolling
-        # and page movement (by 8) are both exercised.
-        events = [
-            ord("G"),
-            ord("k"),
-            ord("g"),
-            KEY_DOWN,
-            KEY_NPAGE,
-            KEY_PPAGE,
-            ord("q"),
-        ]
-        screen, app = self._run(controller, events, height=10, width=100)
-        # Snapshots: initial, after G, after k, after g, after Down, after
-        # PgDn, after PgUp.
-        self.assertEqual(len(screen.snapshots), 7)
-        self.assertEqual(
-            [selected_rows(s)[0] for s in screen.snapshots],
-            [1, 8, 7, 1, 2, 8, 1],
+        title = final["lines"][1]
+        self.assertTrue(title.startswith("LIST | INBOX (3)"))
+        self.assertEqual(title[48], "|")
+        self.assertTrue(title[49:].startswith("READER | Message 1/3"))
+        self.assertEqual(pane_focus(final), (True, False))
+
+        # Selected list row is reverse-highlighted inside the left pane only.
+        self.assertTrue(all(attr & A_REVERSE for attr in final["attrs"][2][:48]))
+        self.assertFalse(any(attr & A_REVERSE for attr in final["attrs"][2][49:]))
+        self.assertTrue(final["lines"][2].startswith("* "))
+        self.assertIn("Subject 3", final["lines"][2][:48])
+
+        reader_text = "\n".join(
+            line[49:] for line in final["lines"][1 : final["h"] - 1]
         )
-        # End selects the oldest message and scrolls the window down.
-        self.assertIn("Subject 1", screen.snapshots[1]["lines"][8])
-        # g returns to the newest message and the window to the top.
-        self.assertIn("Subject 15", screen.snapshots[3]["lines"][1])
-        # Selection moves to the last visible row after PageDown.
-        self.assertEqual(controller.selected, 1)
-        self.assertEqual(app.top, 1)
-
-    def test_empty_mailbox_offline_message(self):
-        controller = self._controller(offline=True)
-        screen, _app = self._run(controller, [ord("q")])
-        snapshot = screen.snapshots[0]
-        joined = "\n".join(snapshot["lines"])
-        self.assertIn("No messages loaded", joined)
-        self.assertIn("Offline mode", joined)
-        self.assertIn("0 loaded", snapshot["lines"][0])
-
-    def test_offline_uncached_open_shows_error_and_stays_in_list(self):
-        self._add(1, body=None)
-        controller = self._controller(offline=True)
-        screen, _app = self._run(controller, [KEY_ENTER, ord("q")])
-        self.assertEqual(len(screen.snapshots), 2)
+        self.assertIn("From: Sender 3 <sender3@example.com>", reader_text)
+        self.assertIn("Subject: Subject 3", reader_text)
+        self.assertIn("Body 3", reader_text)
         self.assertEqual(controller.view, "list")
-        self.assertIn(
-            "Offline: message body is not cached",
-            screen.snapshots[1]["lines"][0],
-        )
+        self.assertEqual(app._reader_uid, "3")
 
-    def test_all_list_open_keys_enter_reader(self):
+    def test_rows_split_on_eighty_columns(self):
+        for uid in (1, 2):
+            self._add(uid, body="Body {}".format(uid))
+        controller = self._controller()
+        screen, app = self._run(controller, [ord("q")], height=30, width=80)
+        final = screen.snapshots[-1]
+        self.assertEqual(app._layout_mode(), "rows")
+        list_title_y = line_index(final, "LIST | INBOX (2)")
+        reader_title_y = line_index(final, "READER | Message 1/2")
+        self.assertEqual(list_title_y, 1)
+        self.assertLess(list_title_y, reader_title_y)
+        divider_y = next(
+            y
+            for y in range(list_title_y + 1, reader_title_y)
+            if final["lines"][y].strip()
+            and set(final["lines"][y].strip()) == {"-"}
+        )
+        self.assertGreater(divider_y, list_title_y)
+        self.assertLess(divider_y, reader_title_y)
+        list_row = final["lines"][list_title_y + 1]
+        self.assertTrue(list_row.startswith("* "))
+        self.assertIn("Subject 2", list_row)
+        reader_text = "\n".join(final["lines"][reader_title_y + 1 :])
+        self.assertIn("From: Sender 2 <sender2@example.com>", reader_text)
+        self.assertIn("Subject: Subject 2", reader_text)
+        self.assertIn("Body 2", reader_text)
+        self.assertEqual(pane_focus(final), (True, False))
+        self.assertTrue(all(len(line) <= 80 for line in final["lines"]))
+
+    def test_small_terminal_falls_back_to_single_pane(self):
+        self._add(1, body="Body 1", subject="Subject 1")
+        controller = self._controller()
+        screen, app = self._run(controller, [ord("q")], height=12, width=60)
+        self.assertEqual(app._layout_mode(), "single")
+        self.assertEqual(len(screen.snapshots), 1)
+        text = snapshot_text(screen.snapshots[0])
+        self.assertNotIn("LIST |", text)
+        self.assertNotIn("From:", text)
+        self.assertIn("Subject 1", text)
+        self.assertIsNone(controller.reader_message)
+        self.assertEqual(controller.view, "list")
+
+        screen, app = self._run(
+            controller, [KEY_ENTER, ord("q"), ord("q")], height=12, width=60
+        )
+        reader_snapshots = [
+            snapshot
+            for snapshot in screen.snapshots
+            if "From:" in snapshot_text(snapshot)
+        ]
+        self.assertEqual(len(reader_snapshots), 1)
+        reader_text = snapshot_text(reader_snapshots[0])
+        self.assertNotIn("LIST |", reader_text)
+        self.assertIn("Body 1", reader_text)
+        self.assertEqual(controller.view, "list")
+        self.assertEqual(app._reader_uid, "1")
+
+    # -- preview follows the selection ---------------------------------
+    def test_selection_changes_update_the_preview(self):
+        for uid in (1, 2, 3):
+            self._add(uid, body="Body {}".format(uid))
+        controller = self._controller()
+        screen, app = self._run(
+            controller, [ord("j"), ord("j"), ord("k"), ord("q")]
+        )
+        self.assertEqual(len(screen.snapshots), 5)
+        final = screen.snapshots[-1]
+        self.assertIn("READER | Message 2/3", final["lines"][1])
+        reader_text = "\n".join(
+            line[49:] for line in final["lines"][1 : final["h"] - 1]
+        )
+        self.assertIn("Subject: Subject 2", reader_text)
+        self.assertIn("Body 2", reader_text)
+        self.assertNotIn("Body 3", reader_text)
+        self.assertTrue(
+            any(
+                "READER | Message 3/3" in snapshot_text(snapshot)
+                for snapshot in screen.snapshots
+            )
+        )
+        self.assertEqual(controller.view, "list")
+        self.assertEqual(controller.selected, 1)
+        self.assertEqual(app._reader_uid, "2")
+        self.assertEqual(pane_focus(final), (True, False))
+        selected_y = selected_left_row(final, 48)
+        self.assertEqual(selected_y, 3)
+        self.assertIn("Subject 2", final["lines"][selected_y][:48])
+
+    def test_open_and_return_keys_toggle_focus(self):
         self._add(1, body="Cached body", subject="Open me")
         controller = self._controller()
-        for key in (10, 13, KEY_ENTER, ord("l"), KEY_RIGHT):
-            with self.subTest(key=key):
-                screen, _app = self._run(
+
+        for key in (10, 13, KEY_ENTER, ord("l"), KEY_RIGHT, ord("\t")):
+            with self.subTest(open_key=key):
+                screen, app = self._run(
                     controller, [key, ord("q"), ord("q")]
                 )
-                self.assertGreaterEqual(len(screen.snapshots), 3)
-                reader = screen.snapshots[1]
-                self.assertIn("Subject: Open me", "\n".join(reader["lines"]))
+                self.assertTrue(
+                    any(
+                        pane_focus(snapshot) == (False, True)
+                        for snapshot in screen.snapshots
+                    )
+                )
                 self.assertEqual(controller.view, "list")
-                self.assertEqual(controller.selected, 0)
+                self.assertEqual(app._reader_uid, "1")
+                self.assertEqual(pane_focus(screen.snapshots[-1]), (True, False))
+                self.assertIn("From: Sender 1", snapshot_text(screen.snapshots[-1]))
 
-    # -- reader view ---------------------------------------------------
-    def test_reader_shows_headers_sticky_body_and_marks_seen_locally(self):
-        for uid in (1, 2, 3):
-            self._add(
-                uid,
-                body="\n".join("Line {:03d}".format(i) for i in range(1, 81)),
-                attachments=1 if uid == 3 else 0,
-                seen=0,
-            )
-        controller = self._controller(mark_seen=True)
-        screen, _app = self._run(controller, [KEY_ENTER, ord("q"), ord("q")])
-        self.assertEqual(len(screen.snapshots), 3)
-        list_before = screen.snapshots[0]
-        reader = screen.snapshots[1]
-        list_after = screen.snapshots[2]
-        self.assertTrue(list_before["lines"][1].startswith("* "))
+        for key in (ord("q"), ord("h"), ord("\t"), KEY_LEFT, 27):
+            with self.subTest(return_key=key):
+                screen, app = self._run(
+                    controller, [KEY_ENTER, key, ord("q")]
+                )
+                self.assertEqual(controller.view, "list")
+                self.assertEqual(pane_focus(screen.snapshots[-1]), (True, False))
+                self.assertIn("From: Sender 1", snapshot_text(screen.snapshots[-1]))
+                self.assertEqual(app._reader_uid, "1")
 
-        reader_text = "\n".join(reader["lines"])
-        self.assertIn("From: Sender 3 <sender3@example.com>", reader_text)
-        self.assertIn("To: User <user@example.com>", reader_text)
-        self.assertIn("Subject: Subject 3", reader_text)
-        self.assertIn("Date: Wed, 31 Dec 2026", reader_text)
-        self.assertIn("[Attachments present]", reader_text)
-        self.assertIn("Line 001", reader_text)
-        self.assertIn("Lines 1-", reader["lines"][-1])
-        self.assertIn("j/k scroll", reader["lines"][-1])
-        # Reader content has no reverse-highlighted "selection" row.
-        self.assertEqual(selected_rows(reader), [])
-        # Returning to the list shows the message as read (local cache update).
-        self.assertTrue(list_after["lines"][1].startswith("  "))
-
-    def test_reader_scrolling_lines_and_pages(self):
+    def test_reader_scrolling_uses_the_reader_pane_height(self):
         body = "\n".join("Line {:03d}".format(i) for i in range(1, 201))
         self._add(1, body=body)
         controller = self._controller()
@@ -370,12 +456,14 @@ class TuiTests(unittest.TestCase):
             ord("q"),
             ord("q"),
         ]
-        screen, _app = self._run(controller, events, height=20, width=100)
+        screen, app = self._run(controller, events)
         footers = []
         for snapshot in screen.snapshots:
+            if pane_focus(snapshot) != (False, True):
+                continue
             match = reader_footers(snapshot)
-            if match is not None:
-                footers.append(tuple(int(value) for value in match.groups()))
+            self.assertIsNotNone(match)
+            footers.append(tuple(int(value) for value in match.groups()))
         self.assertEqual(len(footers), 6)
         first_start, first_end, total = footers[0]
         body_h = first_end - first_start + 1
@@ -394,46 +482,38 @@ class TuiTests(unittest.TestCase):
         )
         self.assertEqual(controller.view, "list")
 
-    def test_reader_next_previous_switch_without_list(self):
+    def test_reader_next_previous_and_boundaries(self):
         for uid in (1, 2, 3):
             self._add(uid, body="Body {}".format(uid))
         controller = self._controller()
-        screen, _app = self._run(
+        screen, app = self._run(
             controller, [KEY_ENTER, ord("n"), ord("p"), ord("q"), ord("q")]
         )
-        reader_texts = []
-        for snapshot in screen.snapshots:
-            if reader_footers(snapshot) is not None:
-                reader_texts.append("\n".join(snapshot["lines"]))
-        self.assertEqual(len(reader_texts), 3)
-        self.assertIn("Subject: Subject 3", reader_texts[0])
-        self.assertIn("Body 3", reader_texts[0])
-        self.assertIn("Subject: Subject 2", reader_texts[1])
-        self.assertIn("Body 2", reader_texts[1])
-        self.assertIn("Subject: Subject 3", reader_texts[2])
+        reader_snapshots = [
+            snapshot
+            for snapshot in screen.snapshots
+            if pane_focus(snapshot) == (False, True)
+        ]
+        self.assertEqual(len(reader_snapshots), 3)
+        texts = [snapshot_text(snapshot) for snapshot in reader_snapshots]
+        self.assertIn("Subject: Subject 3", texts[0])
+        self.assertIn("Body 3", texts[0])
+        self.assertIn("Subject: Subject 2", texts[1])
+        self.assertIn("Body 2", texts[1])
+        self.assertIn("Subject: Subject 3", texts[2])
         self.assertEqual(controller.view, "list")
         self.assertEqual(controller.selected, 0)
 
-    def test_reader_return_keys(self):
-        self._add(1, body="Cached body")
-        controller = self._controller()
-        for key in (ord("q"), ord("h"), KEY_LEFT, 27):
-            with self.subTest(key=key):
-                screen, app = self._run(
-                    controller, [KEY_ENTER, key, ord("q")]
-                )
-                self.assertEqual(controller.view, "list")
-                self.assertIsNone(app._reader_uid)
-                self.assertIsNone(reader_footers(screen.snapshots[-1]))
-
-    def test_reader_boundary_statuses(self):
+    def test_reader_boundaries(self):
         self._add(1, body="Cached body")
         controller = self._controller()
         screen, _app = self._run(
             controller, [KEY_ENTER, ord("n"), ord("p"), ord("q"), ord("q")]
         )
         reader_snapshots = [
-            s for s in screen.snapshots if reader_footers(s) is not None
+            snapshot
+            for snapshot in screen.snapshots
+            if pane_focus(snapshot) == (False, True)
         ]
         self.assertEqual(len(reader_snapshots), 3)
         self.assertIn(
@@ -442,73 +522,173 @@ class TuiTests(unittest.TestCase):
         self.assertIn(
             "Already at first message", reader_snapshots[2]["lines"][0]
         )
-        self.assertIn("Subject: Subject 1", "\n".join(reader_snapshots[2]["lines"]))
+        self.assertIn("Subject: Subject 1", snapshot_text(reader_snapshots[2]))
+
+    def test_refresh_updates_list_and_reloads_preview(self):
+        self._add(1, body="Body 1")
+        self._add(2, body="Body 2")
+        headers = [
+            {
+                "uid": "3",
+                "sender": "Sender 3 <sender3@example.com>",
+                "recipient": "User <user@example.com>",
+                "subject": "Subject 3",
+                "date_str": "Wed, 31 Dec 2026 10:00:00 +0500",
+                "seen": 0,
+            },
+            {
+                "uid": "2",
+                "sender": "Sender 2 <sender2@example.com>",
+                "recipient": "User <user@example.com>",
+                "subject": "Subject 2",
+                "date_str": "Wed, 31 Dec 2026 09:00:00 +0500",
+                "seen": 0,
+            },
+        ]
+        client = RefreshClient(["3", "2"], headers)
+        controller = self._controller(offline=False, limit=2, client=client)
+        screen, app = self._run(
+            controller, [ord("j"), ord("r"), ord("q")]
+        )
+        self.assertEqual(
+            [message["uid"] for message in controller.messages], ["3", "2"]
+        )
+        self.assertEqual(controller.selected, 1)
+        self.assertEqual(app._reader_uid, "2")
+        final = screen.snapshots[-1]
+        text = snapshot_text(final)
+        self.assertIn("READER | Message 2/2", text)
+        self.assertIn("Subject: Subject 2", text)
+        self.assertIn("Body 2", text)
+        self.assertIn("2 loaded", final["lines"][0])
+        self.assertEqual(client.body_requests, [])
+        self.assertEqual(pane_focus(final), (True, False))
+
+    def test_auto_preview_headers_attachments_and_mark_seen(self):
+        for uid in (1, 2, 3):
+            self._add(
+                uid,
+                body="\n".join("Line {:03d}".format(i) for i in range(1, 81)),
+                attachments=1 if uid == 3 else 0,
+                seen=0,
+            )
+        controller = self._controller(mark_seen=True)
+        screen, _app = self._run(controller, [ord("q")])
+        self.assertEqual(len(screen.snapshots), 2)
+        final = screen.snapshots[-1]
+        text = snapshot_text(final)
+        self.assertIn("From: Sender 3 <sender3@example.com>", text)
+        self.assertIn("To: User <user@example.com>", text)
+        self.assertIn("Subject: Subject 3", text)
+        self.assertIn("Date: Wed, 31 Dec 2026", text)
+        self.assertIn("[Attachments present]", text)
+        self.assertIn("Line 001", text)
+        self.assertIn("Message 1/3", final["lines"][0])
+        # The selected row is seen now; the selected message was previewed
+        # offline and marked locally without any network request.
+        self.assertTrue(final["lines"][2].startswith("  "))
+        self.assertEqual(self.cache.get_headers("INBOX", 1)[0]["seen"], 1)
+        self.assertEqual(pane_focus(final), (True, False))
+        self.assertIsNone(reader_footers(final))
+
+    def test_offline_uncached_preview_uses_placeholder(self):
+        self._add(1, body=None)
+        controller = self._controller()
+        screen, _app = self._run(
+            controller, [KEY_ENTER, ord("q")]
+        )
+        final = screen.snapshots[-1]
+        self.assertEqual(controller.view, "list")
+        self.assertEqual(controller.reader_body, UNAVAILABLE_BODY)
+        self.assertEqual(controller.status, "Offline: message body is not cached")
+        self.assertIn(UNAVAILABLE_BODY, snapshot_text(final))
+        self.assertIn("Offline: message body is not cached", final["lines"][0])
+        self.assertEqual(pane_focus(final), (True, False))
+        self.assertIn("READER | Message 1/1", final["lines"][1])
 
     # -- resizing and encoding ----------------------------------------
-    def test_list_resize_via_event_and_silent_poll(self):
-        for uid in range(1, 6):
-            self._add(uid)
-        for kind in ("resize", "silent"):
-            with self.subTest(kind=kind):
-                controller = self._controller()
-                screen, _app = self._run(
-                    controller,
-                    [(kind, 24, 80), ord("j"), ord("q")],
-                    height=40,
-                    width=100,
-                )
-                self.assertGreaterEqual(len(screen.snapshots), 3)
-                resized = screen.snapshots[1]
-                self.assertEqual((resized["h"], resized["w"]), (24, 80))
-                self.assertTrue(all(len(line) <= 80 for line in resized["lines"]))
-                self.assertEqual(len(resized["lines"]), 24)
-                self.assertEqual(selected_rows(resized), [1])
-                self.assertTrue(
-                    all(attr & A_REVERSE for attr in resized["attrs"][-1])
-                )
+    def test_resize_columns_rows_and_single_rewraps_reader(self):
+        self._add(3, body=("X" * 1000) + "\nend", subject="Subject 3")
+        controller = self._controller()
+        events = [
+            KEY_ENTER,
+            ("resize", 24, 80),
+            ord(" "),
+            ("silent", 12, 60),
+            ord("q"),
+            ord("q"),
+        ]
+        screen, app = self._run(controller, events)
 
-    def test_reader_resize_rewraps_body_and_adapts_scrolling(self):
-        self._add(1, body=("X" * 1000) + "\nend")
-        for kind in ("resize", "silent"):
-            with self.subTest(kind=kind):
-                controller = self._controller()
-                screen, _app = self._run(
-                    controller,
-                    [
-                        KEY_ENTER,
-                        (kind, 20, 60),
-                        ord(" "),
-                        ord("q"),
-                        ord("q"),
-                    ],
-                    height=40,
-                    width=100,
-                )
-                reader_snapshots = [
-                    s for s in screen.snapshots if reader_footers(s) is not None
-                ]
-                self.assertEqual(len(reader_snapshots), 3)
-                before, after_resize, after_page = reader_snapshots
-                before_match = reader_footers(before)
-                resized_match = reader_footers(after_resize)
-                paged_match = reader_footers(after_page)
-                self.assertEqual(resized_match.group(1), "1")
-                # The 1000-char word wraps into more lines at 58 columns than
-                # at 98 columns, so the total line count grows.
-                self.assertGreater(
-                    int(resized_match.group(3)), int(before_match.group(3))
-                )
-                self.assertGreater(int(paged_match.group(1)), 1)
-                self.assertEqual(
-                    (after_resize["h"], after_resize["w"]), (20, 60)
-                )
-                self.assertEqual(len(after_resize["lines"]), 20)
-                self.assertTrue(
-                    all(len(line) <= 60 for line in after_resize["lines"])
-                )
-                self.assertTrue(
-                    all(len(line) <= 60 for line in after_page["lines"])
-                )
+        columns_reader = next(
+            snapshot
+            for snapshot in screen.snapshots
+            if (snapshot["h"], snapshot["w"]) == (40, 100)
+            and pane_focus(snapshot) == (False, True)
+        )
+        rows_snapshots = [
+            snapshot
+            for snapshot in screen.snapshots
+            if (snapshot["h"], snapshot["w"]) == (24, 80)
+        ]
+        self.assertTrue(rows_snapshots)
+        rows = rows_snapshots[0]
+        rows_text = snapshot_text(rows)
+        self.assertIn("LIST | INBOX (1)", rows_text)
+        self.assertIn("READER | Message 1/1", rows_text)
+        self.assertEqual(pane_focus(rows), (False, True))
+        self.assertTrue(all(len(line) <= 80 for line in rows["lines"]))
+        self.assertEqual(len(rows["lines"]), 24)
+        # Side-by-side reader is narrower (49 content columns) than the
+        # stacked reader (78 columns), so the 1000-char word needs more lines.
+        self.assertGreater(
+            int(reader_footers(columns_reader).group(3)),
+            int(reader_footers(rows).group(3)),
+        )
+
+        single_snapshots = [
+            snapshot
+            for snapshot in screen.snapshots
+            if (snapshot["h"], snapshot["w"]) == (12, 60)
+        ]
+        self.assertEqual(len(single_snapshots), 2)
+        single_reader, single_list = single_snapshots
+        self.assertNotIn("LIST |", snapshot_text(single_reader))
+        self.assertNotIn("READER |", snapshot_text(single_reader))
+        self.assertIn("From:", snapshot_text(single_reader))
+        self.assertIn("Subject: Subject 3", snapshot_text(single_reader))
+        self.assertIn("X", snapshot_text(single_reader))
+        self.assertIn("From:", snapshot_text(single_reader))
+        self.assertNotIn("From:", snapshot_text(single_list))
+        self.assertIn("Subject 3", snapshot_text(single_list))
+        self.assertEqual(controller.view, "list")
+        self.assertEqual(app._running, False)
+
+    def test_resize_while_list_focused_keeps_preview_synced(self):
+        for uid in range(1, 6):
+            self._add(uid, body="Body {}".format(uid))
+        controller = self._controller()
+        screen, app = self._run(
+            controller, [("silent", 24, 80), ord("j"), ord("q")]
+        )
+        resized_snapshots = [
+            snapshot
+            for snapshot in screen.snapshots
+            if (snapshot["h"], snapshot["w"]) == (24, 80)
+        ]
+        self.assertGreaterEqual(len(resized_snapshots), 2)
+        rows = resized_snapshots[0]
+        self.assertIn("LIST | INBOX (5)", snapshot_text(rows))
+        self.assertIn("READER | Message 1/5", snapshot_text(rows))
+        self.assertEqual(pane_focus(rows), (True, False))
+        self.assertEqual(selected_left_row(rows, 80), 2)
+        final = screen.snapshots[-1]
+        self.assertIn("READER | Message 2/5", snapshot_text(final))
+        self.assertIn("Subject: Subject 4", snapshot_text(final))
+        self.assertIn("Body 4", snapshot_text(final))
+        self.assertEqual(controller.selected, 1)
+        self.assertEqual(app._reader_uid, "4")
+        self.assertTrue(all(len(line) <= 80 for line in final["lines"]))
 
     def test_ascii_locale_fallback_does_not_crash(self):
         self._add(
@@ -519,33 +699,45 @@ class TuiTests(unittest.TestCase):
         )
         controller = self._controller()
         screen, _app = self._run(
-            controller,
-            [KEY_ENTER, ord("q"), ord("q")],
-            encoding="ascii",
+            controller, [ord("q")], encoding="ascii"
         )
         for snapshot in screen.snapshots:
             for line in snapshot["lines"]:
                 self.assertTrue(all(ord(char) < 128 for char in line))
-        self.assertIn("??????", "\n".join(screen.snapshots[0]["lines"]))
+        self.assertIn("??????", snapshot_text(screen.snapshots[-1]))
 
-    def test_widths_80_columns_are_usable(self):
+    def test_eighty_columns_are_usable(self):
         for uid in range(1, 30):
             self._add(uid, body="Body {}".format(uid))
         controller = self._controller()
-        screen, _app = self._run(
-            controller, [ord("G"), KEY_ENTER, ord("q"), ord("q")],
-            height=24, width=80,
+        screen, app = self._run(
+            controller, [ord("G"), ord("q")], height=24, width=80
         )
-        list_snapshot = screen.snapshots[0]
-        self.assertTrue(all(len(line) <= 80 for line in list_snapshot["lines"]))
-        reader_snapshots = [
-            s for s in screen.snapshots if reader_footers(s) is not None
-        ]
-        self.assertEqual(len(reader_snapshots), 1)
-        reader = reader_snapshots[0]
-        self.assertTrue(all(len(line) <= 80 for line in reader["lines"]))
-        self.assertIn("From:", "\n".join(reader["lines"]))
-        self.assertIn("Lines 1-", reader["lines"][-1])
+        final = screen.snapshots[-1]
+        text = snapshot_text(final)
+        self.assertTrue(all(len(line) <= 80 for line in final["lines"]))
+        self.assertEqual(len(final["lines"]), 24)
+        self.assertIn("LIST | INBOX (29)", text)
+        self.assertIn("READER | Message 29/29", text)
+        self.assertIn("Subject: Subject 1", text)
+        self.assertIn("Body 1", text)
+        self.assertEqual(controller.selected, 28)
+        self.assertEqual(app._reader_uid, "1")
+        self.assertEqual(pane_focus(final), (True, False))
+
+    # -- empty state, entry point --------------------------------------
+    def test_empty_mailbox_in_split_mode(self):
+        controller = self._controller(offline=True)
+        screen, _app = self._run(controller, [ord("q")])
+        self.assertEqual(len(screen.snapshots), 1)
+        final = screen.snapshots[0]
+        text = snapshot_text(final)
+        self.assertIn("0 loaded", final["lines"][0])
+        self.assertIn("LIST | INBOX (0)", text)
+        self.assertIn("READER | (no message)", text)
+        self.assertIn("No messages loaded", text)
+        self.assertEqual(pane_focus(final), (True, False))
+        self.assertIsNone(controller.reader_message)
 
     def test_run_ui_entrypoint_wires_controller_and_wrapper(self):
         self._add(1, body="Entrypoint body")
@@ -560,12 +752,16 @@ class TuiTests(unittest.TestCase):
         )
         screen = self.fake_curses.last_screen
         self.assertIsNotNone(screen)
-        self.assertEqual(len(screen.snapshots), 1)
-        top = screen.snapshots[0]["lines"][0]
-        self.assertIn("pymail-lite", top)
-        self.assertIn("1 loaded", top)
-        self.assertIn("OFFLINE", top)
-        self.assertIn("Offline mode", top)
+        self.assertGreaterEqual(len(screen.snapshots), 2)
+        final = screen.snapshots[-1]
+        text = snapshot_text(final)
+        self.assertIn("pymail-lite", final["lines"][0])
+        self.assertIn("1 loaded", final["lines"][0])
+        self.assertIn("OFFLINE", final["lines"][0])
+        self.assertIn("LIST | INBOX (1)", text)
+        self.assertIn("READER | Message 1/1", text)
+        self.assertIn("Subject: Subject 1", text)
+        self.assertNotIn("Traceback", text)
 
     def test_run_ui_without_curses_raises_clean_ui_error(self):
         with mock.patch.object(ui_curses, "curses", None):

@@ -7,6 +7,7 @@ from cache import MailCache
 from imap_client import ImapError
 from ui_curses import (
     EMPTY_BODY,
+    UNAVAILABLE_BODY,
     MailController,
     build_reader_header_lines,
     fit_text,
@@ -404,6 +405,76 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(controller.status, "No message selected")
         self.assertFalse(controller.move_reader(1))
         self.assertEqual(controller.status, "No messages")
+
+    # -- split-preview controller semantics ---------------------------
+    def test_preview_loads_cached_body_without_moving_focus(self):
+        self._add(5, body="preview body", seen=0)
+        client = FakeClient()
+        controller = self._controller(client=client, mark_seen=True)
+        self.assertTrue(controller.open_index(0, focus=False))
+        self.assertEqual(controller.view, "list")
+        self.assertEqual(controller.selected, 0)
+        self.assertEqual(controller.reader_message["uid"], "5")
+        self.assertEqual(controller.reader_body, "preview body")
+        self.assertEqual(client.body_calls, [])
+        self.assertTrue(controller.status.startswith("Message 1/1"))
+        self.assertEqual(
+            self.cache.get_headers("INBOX", 1)[0]["seen"], 1
+        )
+
+        self.assertTrue(controller.open_index(0, focus=True))
+        self.assertEqual(controller.view, "reader")
+        self.assertEqual(client.body_calls, [])
+
+    def test_preview_fetches_remote_body_and_keeps_list_focus(self):
+        self._add(7, body=None, seen=0)
+        client = FakeClient()
+        client.body_result = ("remote preview", True)
+        controller = self._controller(client=client, mark_seen=False)
+        self.assertTrue(controller.open_index(0, focus=False))
+        self.assertEqual(controller.view, "list")
+        self.assertEqual(client.body_calls, [("7", False)])
+        self.assertEqual(controller.reader_body, "remote preview")
+        self.assertEqual(controller.reader_message["has_attachments"], 1)
+        self.assertEqual(self.cache.get_body("INBOX", "7"), "remote preview")
+
+    def test_preview_failure_aligns_pane_with_placeholder(self):
+        self._add(10, body="first body")
+        self._add(2, body=None)
+        controller = self._controller(client=FakeClient(), offline=True)
+        self.assertTrue(controller.open_index(0, focus=False))
+        self.assertEqual(controller.reader_message["uid"], "10")
+        self.assertFalse(controller.open_index(1, focus=False))
+        self.assertFalse(controller.open_index(1, focus=True))
+        self.assertEqual(controller.view, "list")
+        self.assertEqual(controller.selected, 1)
+        self.assertEqual(controller.reader_message["uid"], "2")
+        self.assertEqual(controller.reader_body, UNAVAILABLE_BODY)
+        self.assertEqual(
+            controller.status, "Offline: message body is not cached"
+        )
+
+    def test_preview_network_failure_uses_placeholder_without_breaking_state(self):
+        self._add(10, body="first body")
+        self._add(2, body=None)
+        client = FakeClient()
+        client.body_error = ImapError("network down")
+        controller = self._controller(client=client, mark_seen=False)
+        self.assertTrue(controller.open_index(0, focus=False))
+        self.assertFalse(controller.open_index(1, focus=False))
+        self.assertEqual(controller.view, "list")
+        self.assertEqual(controller.selected, 1)
+        self.assertEqual(controller.reader_message["uid"], "2")
+        self.assertEqual(controller.reader_body, UNAVAILABLE_BODY)
+        self.assertEqual(controller.status, "Open failed: network down")
+
+    def test_clear_reader(self):
+        self._add(1, body="body")
+        controller = self._controller(client=FakeClient(), offline=True)
+        self.assertTrue(controller.open_index(0, focus=False))
+        controller.clear_reader()
+        self.assertIsNone(controller.reader_message)
+        self.assertEqual(controller.reader_body, EMPTY_BODY)
 
 
 class LayoutHelperTests(unittest.TestCase):
