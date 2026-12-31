@@ -881,7 +881,35 @@ class TerminalSetupTests(unittest.TestCase):
             bundled = os.path.join(base, "share", "terminfo")
             os.makedirs(bundled)
             dirs = ui_curses._bundled_terminfo_dirs([venv, base])
-        self.assertEqual(dirs, [bundled])
+        package_dir = os.path.join(
+            os.path.dirname(os.path.abspath(ui_curses.__file__)), "terminfo"
+        )
+        self.assertIn(bundled, dirs)
+        self.assertIn(package_dir, dirs)
+
+    def test_packaged_fallback_terminfo_entries_exist(self):
+        package_dir = os.path.join(
+            os.path.dirname(os.path.abspath(ui_curses.__file__)), "terminfo"
+        )
+        for relative in (
+            "a/ansi",
+            "g/gnome-256color",
+            "l/linux",
+            "s/screen-256color",
+            "t/tmux-256color",
+            "v/vt100",
+            "x/xterm",
+            "x/xterm-256color",
+        ):
+            self.assertTrue(
+                os.path.isfile(os.path.join(package_dir, relative)),
+                relative,
+            )
+        # The packaged database is used even when no interpreter database
+        # exists under the supplied prefixes.
+        self.assertIn(
+            package_dir, ui_curses._bundled_terminfo_dirs([])
+        )
 
     def test_bundled_terminfo_is_appended_to_existing_search_path(self):
         bundled = os.path.join("somewhere", "share", "terminfo")

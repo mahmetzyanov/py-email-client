@@ -30,7 +30,8 @@ Windows единственное исключение — небольшой п�
   последовательностей;
 - обработка `KEY_RESIZE`, узких (80 колонок) и не-UTF-8 терминалов;
 - на Linux автоматический поиск terminfo, поставляемого uv-managed Python,
-  и запасной `TERM`, если окружение не задало рабочий;
+  резервная база terminfo для частых терминалов и запасной `TERM`, если
+  окружение не задало рабочий;
 - понятные ошибки без traceback внутри curses; терминал всегда
   восстанавливается через `curses.wrapper`.
 
@@ -85,8 +86,8 @@ uv run pymail-lite
 
 #### Если curses не находит terminfo
 
-Симптом: `pymail-lite: Terminal error: setupterm: could not find terminfo
-database` или `setupterm: could not find terminal`.
+Симптом: `Cannot initialize the terminal: ... terminfo ...` или
+`Terminal error: setupterm: could not find terminfo database`.
 
 uv-managed Python для Linux поставляет собственную базу terminfo в
 `<sys.prefix>/share/terminfo`, но ncurses не всегда находит её автоматически.
@@ -94,7 +95,10 @@ uv-managed Python для Linux поставляет собственную ба�
 Приложение добавляет этот каталог в `TERMINFO_DIRS` перед запуском curses. Если
 `TERM` не задан или неизвестен, оно также пробует запасные значения
 (`xterm-256color`, `xterm`, `screen-256color`, `screen`, `linux`, `vt100`,
-`ansi`). Обычно этого достаточно.
+`ansi`). В пакет также входит небольшая резервная база terminfo для
+распространённых терминалов (`gnome-256color`, `xterm-256color`,
+`screen-256color`, `tmux-256color`, `linux`, `vt100` и др.); она используется,
+если системная и интерпретаторная базы недоступны.
 
 Если ошибка осталась:
 
@@ -119,6 +123,9 @@ uv-managed Python для Linux поставляет собственную ба�
    unset TERMINFO TERMINFO_DIRS
    uv run pymail-lite
    ```
+
+Резервные terminfo-файлы взяты из базы ncurses и распространяются по её
+лицензии — см. `src/py_email_client/terminfo/COPYING`.
 
 ### Windows
 
@@ -331,8 +338,9 @@ curses. Пароль никогда не записывается в кэш ил
 
 - **Linux / antiX:** только стандартная библиотека Python, включая `curses`.
   Поиск terminfo из uv-managed Python и fallback по `TERM` выполняются в
-  приложении, поэтому системный пакет terminfo нужен только если базы нет
-  вообще.
+  приложении; для распространённых терминалов в пакете есть резервная база
+  terminfo, поэтому системный `ncurses-base` обычно не обязателен (для
+  экзотических `TERM` может понадобиться `ncurses-term`).
 - **Windows:** `windows-curses>=2.4.2` (колёса для Python 3.9–3.11) —
   единственная сторонняя runtime-зависимость, и только на Windows. Она
   ставится автоматически при `uv sync` по маркеру
@@ -383,7 +391,8 @@ py-email-client/
 │   ├── parser.py        # MIME/заголовки, HTML→текст, санитизация
 │   ├── parser_loader.py # совместимость со старым загрузчиком parser
 │   ├── cache.py         # SQLite-кэш заголовков и тел
-│   └── ui_curses.py     # контроллер (без curses) + curses-интерфейс
+│   ├── ui_curses.py     # контроллер (без curses) + curses-интерфейс
+│   └── terminfo/        # резервная база terminfo (ncurses)
 ├── main.py              # запуск `python3 main.py`; shim к пакету
 ├── cache.py, config.py, imap_client.py, parser.py, parser_loader.py,
 │   ui_curses.py         # compat-shims: импорт возвращает модуль пакета
@@ -429,7 +438,7 @@ IMAP-ответы имитируются, есть также сквозной �
 встроенный эмулятор экрана. Покрыты загрузка и валидация `.env`, кэш,
 IMAP-клиент, контроллер, split-раскладка, автоподгрузка предпросмотра,
 переключение фокуса, прокрутка, изменение размера, не-UTF-8 вывод, а также
-поиск terminfo и подбор `TERM`.
+поиск terminfo, резервная база terminfo и подбор `TERM`.
 
 ## Ограничения MVP
 
@@ -452,8 +461,9 @@ IMAP-клиент, контроллер, split-раскладка, автопо�
   выбранного письма, переключение фокуса, прокрутка, изменение размера окна и
   выход.
 - На Linux (WSL Alpine, uv-managed Python 3.11.18) тесты проходят; реальный
-  запуск curses проверен при недоступной системной terminfo и незаданном
-  `TERM`. На целевом antiX i386 запуск стоит проверить отдельно; сторонних
+  запуск curses проверен при `TERM=gnome-256color` и скрытых системной
+  `/etc/terminfo` и terminfo интерпретатора — сработала резервная база из
+  пакета. На целевом antiX i386 запуск стоит проверить отдельно; сторонних
   зависимостей там не требуется.
 
 Целевой объём памяти — менее 40 МБ: приложение не держит в памяти тела всех

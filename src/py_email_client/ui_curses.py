@@ -67,12 +67,14 @@ def short_error_text(exc, limit=240):
 
 
 def _bundled_terminfo_dirs(prefixes=None):
-    """Locate terminfo databases shipped with the running Python.
+    """Locate interpreter- and application-provided terminfo databases.
 
     uv-managed CPython builds bundle their own terminfo files under
     ``<prefix>/share/terminfo``, but ncurses cannot discover a relocatable
     database on its own.  A venv has a different ``sys.prefix`` from the
-    interpreter, so both prefixes are checked.
+    interpreter, so both prefixes are checked.  The application also ships a
+    small fallback database for common terminals, for minimal systems where
+    neither the interpreter nor the OS provides one.
     """
     if prefixes is None:
         prefixes = (
@@ -92,6 +94,11 @@ def _bundled_terminfo_dirs(prefixes=None):
             path = os.path.join(prefix, *relative)
             if os.path.isdir(path) and path not in found:
                 found.append(path)
+    package_dir = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "terminfo"
+    )
+    if os.path.isdir(package_dir) and package_dir not in found:
+        found.append(package_dir)
     return found
 
 
